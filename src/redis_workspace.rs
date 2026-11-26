@@ -1449,7 +1449,8 @@ impl Workspace {
                     }
                     ui.label("This deletes the entire value from Redis.");
                     ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
+                        // The safe choice is highlighted; Delete key stays plain.
+                        if ui.add(crate::controls::primary_button(ui, "Cancel")).clicked() {
                             self.delete_confirmation = false;
                         }
                         delete = ui

@@ -2741,9 +2741,10 @@ impl Rustable {
             ui.add_space(6.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // No keyboard shortcut confirms: repeated Run must never execute this review.
-                confirmed = ui.add(egui::Button::new(RichText::new(action_label).color(Color32::WHITE))
-                    .fill(ui.visuals().error_fg_color).min_size(egui::vec2(0.0, crate::controls::BUTTON_HEIGHT))).clicked();
-                cancelled = ui.add(crate::icons::shortcut_button("Cancel", false, ".", None)).on_hover_text("Escape").clicked();
+                // The safe choice is highlighted; the destructive one is plain with red text.
+                confirmed = ui.add(egui::Button::new(RichText::new(action_label).color(ui.visuals().error_fg_color))
+                    .min_size(egui::vec2(0.0, crate::controls::BUTTON_HEIGHT))).clicked();
+                cancelled = ui.add(crate::icons::primary_shortcut_button(ui, "Cancel", false, ".")).on_hover_text("Escape").clicked();
             });
         });
         cancelled |= modal.should_close();
@@ -6639,12 +6640,28 @@ Right-click to inspect or remove individual changes",
     /// Lists the current table's staged structure changes. Nothing runs until the
     /// user reviews and applies; each change can be removed on its own.
     fn staged_structure_panel(&mut self, ui: &mut egui::Ui) {
-        let staged: Vec<(usize, String)> = self.changes.iter().enumerate()
-            .filter(|(_, change)| change.table() == self.browse.table)
-            .filter_map(|(index, change)| describe_change(change).map(|text| (index, text)))
-            .collect();
+        // Rows hold the change indexes they stand for: an index edit is staged as
+        // DropIndex + CreateIndex and must be shown and unstaged as one change.
+        let mut staged: Vec<(Vec<usize>, String)> = Vec::new();
+        let mut skip = None;
+        for (index, change) in self.changes.iter().enumerate() {
+            if skip == Some(index) || change.table() != self.browse.table { continue; }
+            let Some(text) = describe_change(change) else { continue };
+            if let Change::DropIndex { name, table } = change
+                && let Some(created @ Change::CreateIndex { table: next, .. }) = self.changes.get(index + 1)
+                && next == table
+            {
+                staged.push((vec![index, index + 1], format!("Edit index {name}: {}", describe_change(created).unwrap_or_default())));
+                skip = Some(index + 1);
+            } else {
+                staged.push((vec![index], text));
+            }
+        }
         if staged.is_empty() { return; }
         let idle = self.pending.is_none();
+        // Structure changes are reviewed and applied on their own: MySQL commits DDL
+        // immediately, so a batch must not carry other tables' or row edits.
+        let separate = self.changes.iter().all(|change| change.table() == self.browse.table && describe_change(change).is_some());
         let (mut remove, mut discard, mut apply) = (None, false, false);
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -6660,14 +6677,16 @@ Right-click to inspect or remove individual changes",
                     ui.weak("· nothing runs until you review and apply");
                 });
                 ui.add_space(4.0);
-                for (index, text) in &staged {
+                for (indexes, text) in &staged {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("•").color(Color32::from_rgb(210, 150, 50)));
-                        ui.add(egui::Label::new(text.as_str()).truncate()).on_hover_text(text);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(idle, egui::Button::new("Remove")).on_hover_text("Unstage this change").clicked() {
-                                remove = Some(*index);
+                                remove = Some(indexes.clone());
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(text.as_str()).truncate()).on_hover_text(text);
+                            });
                         });
                     });
                 }
@@ -6675,16 +6694,18 @@ Right-click to inspect or remove individual changes",
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let height = crate::controls::BUTTON_HEIGHT;
-                    apply = ui.add_enabled(idle && !self.safe, crate::controls::primary_button(ui, "Review & apply…").min_size(egui::vec2(130.0, height)))
-                        .on_hover_text(format!("Show the SQL, then apply ({})", crate::icons::shortcut(ui.ctx(), false, "S")))
-                        .on_disabled_hover_text("Turn off Safe mode to apply structure changes.")
+                    apply = ui.add_enabled(idle && !self.safe && separate, crate::controls::primary_button(ui, "Review & apply…").min_size(egui::vec2(130.0, height)))
+                        .on_hover_text("Show the exact SQL first; nothing runs until you confirm it")
+                        .on_disabled_hover_text(if self.safe { "Turn off Safe mode to apply structure changes." }
+                            else { "Save or discard the other staged edits first: structure changes are applied on their own." })
                         .clicked();
                     discard = ui.add_enabled(idle, egui::Button::new("Discard all").min_size(egui::vec2(96.0, height)))
                         .on_hover_text("Unstage every structure change for this table").clicked();
                 });
             });
-        if let Some(index) = remove {
-            self.changes.remove(index);
+        if let Some(indexes) = &remove {
+            // Highest first so earlier positions stay valid.
+            for index in indexes.iter().rev() { self.changes.remove(*index); }
         } else if discard {
             let table = self.browse.table.clone();
             self.changes.retain(|change| change.table() != table || describe_change(change).is_none());
@@ -6693,7 +6714,8 @@ Right-click to inspect or remove individual changes",
             self.record_changes();
             self.review = None;
         }
-        if apply { self.save_changes(false); }
+        // Preview, never save: the SQL review must open even in Silent protection mode.
+        if apply { self.preview_changes(); }
     }
 
     /// Opens the JSON editor for a grid cell, read-only when it cannot be edited.
@@ -12414,10 +12436,7 @@ mod review_recovery_tests {
             Change::DropIndex { table: "users".into(), name: "id_index".into() },
             Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() },
         ];
-        let mut render = |events: Vec<egui::Event>| ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
-            events, ..Default::default()
-        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.staged_structure_panel(ui)); });
+        let mut render = |events: Vec<egui::Event>| panel_frame(&ctx, &mut app, events);
         render(vec![]);
         let output = render(vec![]);
         assert!(output.shapes.iter().any(|s| text_rect(&s.shape, "2 staged structure changes").is_some()), "panel header");
@@ -12430,6 +12449,96 @@ mod review_recovery_tests {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
         assert_eq!(app.changes, vec![Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() }]);
+    }
+
+    fn panel_app(ctx: &egui::Context, changes: Vec<Change>) -> Rustable {
+        let mut app = Rustable::with_preferences(ctx, Preferences::default());
+        // Let the startup command finish: the worker channel is bounded, so a
+        // command still in flight would make the next dispatch fail under load.
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.pending.is_some() && Instant::now() < deadline {
+            app.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.pending.is_none(), "startup command did not finish");
+        app.connections = false;
+        app.safe = false;
+        app.browse.table = "users".into();
+        app.changes = changes;
+        app
+    }
+    fn panel_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>) -> egui::FullOutput {
+        // Fixed 60 fps time steps: wall-clock gaps under a loaded parallel test run
+        // can exceed egui's click duration and turn a click into a long press.
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(time), events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.staged_structure_panel(ui)); })
+    }
+    fn click_text(ctx: &egui::Context, app: &mut Rustable, label: &str) {
+        panel_frame(ctx, app, vec![]);
+        let output = panel_frame(ctx, app, vec![]);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).center();
+        for pressed in [true, false] {
+            panel_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    #[test]
+    fn staged_structure_apply_always_opens_the_sql_review() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, vec![Change::DropIndex { table: "users".into(), name: "id_index".into() }]);
+        click_text(&ctx, &mut app, "Review & apply…");
+        // Plan(false) means preview: the SQL review opens instead of applying directly.
+        assert!(matches!(app.pending, Some(Pending::Plan(false))), "pending = {:?}", app.pending.is_some());
+    }
+
+    #[test]
+    fn staged_structure_apply_waits_while_other_changes_are_staged() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, vec![
+            Change::DropIndex { table: "users".into(), name: "id_index".into() },
+            Change::DeleteRow { table: "users".into(), original: vec![Value::Integer(1)] },
+        ]);
+        click_text(&ctx, &mut app, "Review & apply…");
+        assert!(app.pending.is_none(), "must not plan a batch that mixes row edits with structure changes");
+    }
+
+    #[test]
+    fn staged_index_edit_is_one_row_and_removed_as_a_pair() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, vec![
+            Change::DropIndex { table: "users".into(), name: "id_index".into() },
+            Change::CreateIndex { table: "users".into(), name: "id_index".into(), columns: vec![("name".into(), false)], unique: false },
+        ]);
+        panel_frame(&ctx, &mut app, vec![]);
+        let output = panel_frame(&ctx, &mut app, vec![]);
+        assert!(output.shapes.iter().any(|s| text_rect(&s.shape, "1 staged structure change").is_some()), "an edit is one change");
+        assert!(output.shapes.iter().any(|s| text_rect(&s.shape, "Edit index id_index: Add index id_index on name").is_some()));
+        click_text(&ctx, &mut app, "Remove");
+        assert!(app.changes.is_empty(), "both halves of the edit are unstaged together");
+    }
+
+    #[test]
+    fn destructive_sql_confirmation_highlights_cancel_not_drop() {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_preferences(&ctx, Preferences::default());
+        app.connections = false;
+        app.destructive_confirm = Some(DestructiveRun { tab_id: 0, invalidate_tables: vec!["users".into()],
+            sql: "DROP TABLE users".into(), source: (String::new(), 0), findings: Vec::new(), skip_for_session: false });
+        let mut shapes = Vec::new();
+        for frame in 0..3 {
+            shapes = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 720.0))),
+                time: Some(frame as f64), ..Default::default()
+            }, |ctx| app.destructive_confirmation(ctx)).shapes;
+        }
+        let accent = ctx.style().visuals.selection.bg_fill;
+        assert!(crate::session_windows::launcher_tests::filled_behind(&shapes, "Cancel", accent), "Cancel is the primary button");
+        let error = ctx.style().visuals.error_fg_color;
+        assert!(!crate::session_windows::launcher_tests::filled_behind(&shapes, "Drop 1 table", error), "Drop is not a filled call to action");
     }
 
     #[test]
