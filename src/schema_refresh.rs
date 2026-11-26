@@ -32,6 +32,9 @@ impl Rustable {
         if matches!(self.engine.as_str(), "MySQL" | "MariaDB") { self.connected_database = schemas.selected.clone(); }
         self.schemas = schemas;
         self.objects = objects;
+        self.sidebar_expanded.clear();
+        self.sidebar_cursor = None;
+        self.sidebar_keys = false;
         self.language.invalidate();
         self.status = "Schema refreshed".into();
         if !refresh { return; }
