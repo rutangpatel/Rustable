@@ -428,6 +428,8 @@ struct IndexDraft {
     available_columns: Vec<String>,
     keys: Vec<(String, bool)>,
     unique: bool,
+    /// Editing stages a drop of this index plus the new definition.
+    replaces: Option<String>,
 }
 
 struct AlterDraft {
@@ -937,7 +939,7 @@ impl Rustable {
     }
 
     fn supports_schema_changes(&self) -> bool {
-        matches!(self.engine.as_str(), "SQLite" | "PostgreSQL")
+        matches!(self.engine.as_str(), "SQLite" | "PostgreSQL" | "MySQL" | "MariaDB")
             && self
                 .objects
                 .iter()
@@ -6533,12 +6535,26 @@ Right-click to inspect or remove individual changes",
             ui.label(RichText::new(format!("{} indexes", self.indexes.len())).weak());
             if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !self.columns.is_empty(),egui::Button::new("+ Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).clicked() {
                 let first = self.columns[0].name.clone();
-                self.index_draft = Some(IndexDraft {table:self.browse.table.clone(),name:format!("{}_{}_idx",self.current_table_name(),first),available_columns:self.columns.iter().map(|c|c.name.clone()).collect(),keys:vec![(first,false)],unique:false});
+                self.index_draft = Some(IndexDraft {table:self.browse.table.clone(),name:format!("{}_{}_idx",self.current_table_name(),first),available_columns:self.columns.iter().map(|c|c.name.clone()).collect(),keys:vec![(first,false)],unique:false,replaces:None});
             }
-            if let Some(index) = self.selected_index.and_then(|i|self.indexes.get(i)) {
+            if let Some(index) = self.selected_index.and_then(|i|self.indexes.get(i)).cloned() {
                 let staged = self.changes.iter().any(|c|matches!(c,Change::DropIndex {table,name} if table == &self.browse.table && name == &index.name));
-                if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && index.origin == "c" && !staged,egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(format!("Stage index removal; review with {}", crate::icons::shortcut(ui.ctx(), false, "S"))).clicked() {
+                let ready = schema_editable && !self.safe && self.pending.is_none() && !staged;
+                // "k": MySQL keys with prefixes, expressions or FULLTEXT/SPATIAL can be dropped, not re-created here.
+                if ui.add_enabled(ready && matches!(index.origin.as_str(), "c" | "k"),egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(format!("Stage index removal; review with {}", crate::icons::shortcut(ui.ctx(), false, "S"))).clicked() {
                     self.changes.push(Change::DropIndex {table:self.browse.table.clone(),name:index.name.clone()}); self.record_changes(); self.review=None;
+                }
+                let editable = ready && index.origin == "c"
+                    // Only the MySQL driver marks prefix/descending/expression keys as "k".
+                    && matches!(self.engine.as_str(), "MySQL" | "MariaDB")
+                    && index.columns.iter().all(|name| self.columns.iter().any(|column| &column.name == name));
+                let hint = if editable { format!("Change columns, order or uniqueness; review with {}", crate::icons::shortcut(ui.ctx(), false, "S")) }
+                    else { "Only plain column indexes can be edited here. Use SQL for prefix, expression or full-text indexes.".into() };
+                if ui.add_enabled(editable, egui::Button::new("Edit index…").min_size(egui::vec2(96.0, 26.0)).corner_radius(7)).on_hover_text(hint).on_disabled_hover_text("Only plain column indexes can be edited here.").clicked() {
+                    self.index_draft = Some(IndexDraft { table: self.browse.table.clone(), name: index.name.clone(),
+                        available_columns: self.columns.iter().map(|c| c.name.clone()).collect(),
+                        keys: index.columns.iter().map(|name| (name.clone(), false)).collect(),
+                        unique: index.unique, replaces: Some(index.name.clone()) });
                 }
                 if staged {ui.label(RichText::new("Removal staged").color(Color32::from_rgb(210,150,50)));}
             }
@@ -7241,7 +7257,7 @@ Right-click to inspect or remove individual changes",
         if let Some(mut draft) = self.index_draft.take() {
             let mut open = true;
             let mut stage = false;
-            egui::Window::new("Create index")
+            egui::Window::new(if draft.replaces.is_some() { "Edit index" } else { "Create index" })
                 .id(egui::Id::new((ctx.viewport_id(), "Create index")))
                 .open(&mut open)
                 .collapsible(false)
@@ -7321,11 +7337,16 @@ Right-click to inspect or remove individual changes",
                                 && self.pending.is_none()
                                 && !draft.name.trim().is_empty()
                                 && !draft.keys.is_empty(),
-                            egui::Button::new("Stage index"),
+                            egui::Button::new(if draft.replaces.is_some() { "Stage index changes" } else { "Stage index" }),
                         )
                         .clicked();
                 });
             if stage {
+                if let Some(old) = &draft.replaces {
+                    // One ALTER TABLE drops and re-creates it, so the edit is atomic.
+                    self.changes.retain(|c| !matches!(c, Change::DropIndex { table, name } if table == &draft.table && name == old));
+                    self.changes.push(Change::DropIndex { table: draft.table.clone(), name: old.clone() });
+                }
                 self.changes.push(Change::CreateIndex {
                     table: draft.table,
                     name: draft.name,

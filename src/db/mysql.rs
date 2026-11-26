@@ -10,6 +10,7 @@ mod export;
 mod expressions;
 mod import;
 mod safe;
+mod structure;
 #[cfg(test)]
 mod transport_tests;
 
@@ -292,21 +293,31 @@ impl MysqlDriver {
             let name = row.get::<String, _>("Key_name").ok_or("Missing index name")?;
             let position = row.get::<u64, _>("Seq_in_index").ok_or("Missing index position")?;
             let non_unique = row.get::<u64, _>("Non_unique").ok_or("Missing index uniqueness")?;
-            let column = row.get::<Option<String>, _>("Column_name").flatten()
+            let plain_column = row.get::<Option<String>, _>("Column_name").flatten();
+            // The structure editor recreates only plain ascending column keys;
+            // prefixes, expressions, descending parts and FULLTEXT/SPATIAL keep "k".
+            let plain = plain_column.is_some()
+                && row.get::<Option<u64>, _>("Sub_part").flatten().is_none()
+                && row.get::<Option<String>, _>("Collation").flatten().as_deref() != Some("D")
+                && row.get::<String, _>("Index_type").is_some_and(|kind| kind.eq_ignore_ascii_case("BTREE") || kind.eq_ignore_ascii_case("HASH"));
+            let column = plain_column
                 .or_else(|| row.get::<Option<String>, _>("Expression").flatten())
                 .unwrap_or_else(|| "(expression)".into());
-            entries.push((name, position, non_unique, column));
+            entries.push((name, position, non_unique, column, plain));
         }
         entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        for (name, _, non_unique, column) in entries {
+        for (name, _, non_unique, column, plain) in entries {
+            // "pk": primary key, "c": droppable and editable, "k": droppable only.
+            let origin = if name == "PRIMARY" { "pk" } else if plain { "c" } else { "k" };
             let index = indexes.entry(name.clone()).or_insert_with(|| Index {
-                name, unique: non_unique == 0, origin: "table definition".into(), partial: false,
+                name, unique: non_unique == 0, origin: origin.into(), partial: false,
                 columns: Vec::new(),
                 // Use server-authored DDL, retaining prefix lengths, expressions,
                 // ordering, visibility and engine-specific attributes exactly.
                 ddl: ddl.clone(),
             });
             index.columns.push(column);
+            if origin == "k" { index.origin = "k".into(); }
         }
         // Bound each batch while avoiding one network round trip per trigger.
         // Permission errors terminate multi-statement execution; retry that
@@ -822,6 +833,9 @@ impl Driver for MysqlDriver {
         Ok(TableData { details_loaded: true, sql, parameters, grid, columns: object.columns, indexes, triggers, foreign_keys })
     }
     fn plan(&mut self, changes: &[Change]) -> Result<ChangePlan, String> {
+        if changes.iter().any(structure::is_structure_change) {
+            return structure::plan(self, changes);
+        }
         self.require_idle()?;
         let schema = self.schemas.selected.clone().ok_or("Choose a database first")?;
         let mut objects = Vec::new();
@@ -872,6 +886,7 @@ impl Driver for MysqlDriver {
             .ok_or_else(|| "Missing saved-row result".into())
     }
     fn apply(&mut self, plan: &ChangePlan) -> Result<(), String> {
+        if structure::is_structure_plan(plan) { return structure::apply(self, plan); }
         editing::apply(self, plan)
     }
     fn import_csv(&mut self, request: &csv_import::Request, cancel: &AtomicBool) -> Result<u64, String> {

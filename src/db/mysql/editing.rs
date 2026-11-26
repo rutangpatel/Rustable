@@ -155,7 +155,7 @@ pub(super) fn schema_signature(ddl: &str, mode: Mode) -> Result<Vec<String>, Str
 }
 
 
-fn snapshot_table(key: &str) -> Result<(String, String), String> {
+pub(super) fn snapshot_table(key: &str) -> Result<(String, String), String> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(&crate::sql::mysql::Lexer(Mode::default()), key)
         .tokenize().map_err(|error| error.to_string())?;
