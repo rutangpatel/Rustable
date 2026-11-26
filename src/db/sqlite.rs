@@ -1085,6 +1085,9 @@ fn plan_changes(conn: &Connection, changes: &[Change]) -> Result<ChangePlan, Str
             });
         }
     }
+    if changes.iter().any(|change| matches!(change, Change::DropColumn { .. })) {
+        return Err("Dropping columns is not supported for SQLite yet".into());
+    }
     append_rebuilds(conn, changes, &mut plan)?;
     append_index_changes(conn, changes, &mut plan)?;
     for change in changes {
@@ -2330,6 +2333,12 @@ mod change_tests {
         );
         conn.execute("UPDATE t SET n=0 WHERE id=2", []).unwrap();
         apply_plan(&mut conn, &plan).unwrap();
+    }
+    #[test]
+    fn dropping_columns_is_rejected() {
+        let conn = connection();
+        let drop = Change::DropColumn { table: "t".into(), column: "name".into() };
+        assert_eq!(plan_changes(&conn, &[drop]).unwrap_err(), "Dropping columns is not supported for SQLite yet");
     }
     #[test]
     fn rename_is_quoted_and_stale_schema_invalidates_review() {

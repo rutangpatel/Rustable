@@ -280,6 +280,11 @@ pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<Ch
                     ),
                 );
             }
+            Change::DropColumn { column, .. } => {
+                let position = table.columns.iter().position(|entry| entry.name == *column).ok_or("Column no longer exists")?;
+                table.columns.remove(position);
+                push(&mut plan, format!("ALTER TABLE {} DROP COLUMN {};", table.name, quote(column)));
+            }
             Change::DropIndex { name, .. } => {
                 let row=driver.client.query_opt("SELECT n.nspname,c.relname,EXISTS(SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid=c.oid) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE i.indrelid=pg_catalog.to_regclass($1) AND c.relname=$2",&[&table.name,name]).map_err(error)?.ok_or("Index does not belong to this table or no longer exists")?;
                 if row.get::<_, bool>(2) {

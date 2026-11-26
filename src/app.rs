@@ -589,6 +589,7 @@ pub struct Rustable {
     row_selection: row_selection::RowSelection,
     saved_selection: Option<(String, Vec<(String, Value)>)>,
     selected_column: Option<usize>,
+    selected_columns: std::collections::BTreeSet<usize>,
     structure_search: String,
     field_search: String,
     csv_preview: Option<db::csv_preview::Preview>,
@@ -1293,6 +1294,7 @@ impl Rustable {
             row_selection: Default::default(),
             saved_selection: None,
             selected_column: None,
+            selected_columns: Default::default(),
             structure_search: String::new(),
             field_search: String::new(),
             csv_preview: None,
@@ -1599,6 +1601,8 @@ impl Rustable {
                     self.alter_column = None;
                     self.index_draft = None;
                     self.selected_column = None;
+        self.selected_columns.clear();
+                    self.selected_columns.clear();
                     self.structure_search.clear();
                     self.label = label;
                     self.connected_database = database;
@@ -1983,6 +1987,7 @@ impl Rustable {
         self.saved_selection = None;
         self.rename = None;
         self.selected_column = None;
+        self.selected_columns.clear();
         self.structure_search.clear();
         self.browse = Browse {
             limit: self.prefs.page_size,
@@ -2057,6 +2062,7 @@ impl Rustable {
         self.selected_index = None;
         self.selected_indexes.clear();
         self.selected_column = None;
+        self.selected_columns.clear();
         self.row_selection.clear();
         self.selected = None;
         self.dispatch(Command::Browse(self.browse.clone()), Pending::Table);
@@ -3296,6 +3302,9 @@ Right-click to inspect or remove individual changes",
                                 to,
                             } => {
                                 format!("Rename {table}.{from} → {to}")
+                            }
+                            Change::DropColumn { table, column } => {
+                                format!("Remove column {table}.{column}")
                             }
                             Change::AlterColumn { table, column, .. } => {
                                 format!("Alter {table}.{column}")
@@ -6718,6 +6727,10 @@ Right-click to inspect or remove individual changes",
         groups
     }
 
+    fn column_drop_staged(&self, name: &str) -> bool {
+        self.changes.iter().any(|c| matches!(c, Change::DropColumn { table, column } if table == &self.browse.table && column == name))
+    }
+
     fn index_drop_staged(&self, name: &str) -> bool {
         self.changes.iter().any(|c| matches!(c, Change::DropIndex { table, name: n } if table == &self.browse.table && n == name))
     }
@@ -7054,13 +7067,45 @@ Right-click to inspect or remove individual changes",
                         }
                         let width = ui.available_width();
                         ui.allocate_ui_with_layout(egui::vec2(width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let droppable: Vec<String> = self.selected_columns.iter().filter_map(|i| self.columns.get(*i))
+                                .filter(|column| !self.column_drop_staged(&column.name)).map(|column| column.name.clone()).collect();
+                            let sqlite = self.engine == "SQLite";
+                            let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "column" } else { "columns" }, crate::icons::shortcut(ui.ctx(), false, "S"));
+                            if ui.add_enabled(schema_editable && !sqlite && !self.safe && self.pending.is_none() && !droppable.is_empty(), egui::Button::new("− Column").min_size(egui::vec2(86.0, 26.0)).corner_radius(7.0))
+                                .on_hover_text(hover)
+                                .on_disabled_hover_text(if sqlite { "Dropping columns is not supported for SQLite yet" } else { "Select columns to remove" })
+                                .clicked()
+                            {
+                                for name in droppable {
+                                    // The drop replaces any staged edit of that column.
+                                    self.changes.retain(|change| !matches!(change, Change::RenameColumn { table, from, .. } if table == &self.browse.table && from == &name)
+                                        && !matches!(change, Change::AlterColumn { table, column, .. } if table == &self.browse.table && column == &name));
+                                    self.changes.push(Change::DropColumn { table: self.browse.table.clone(), column: name });
+                                }
+                                self.record_changes();
+                                self.review = None;
+                            }
                             sidebar_search(ui, &mut self.structure_search, "Search for column…");
                         });
                     });
                 });
             });
-        self.staged_structure_panel(ui);
+        self.pending_changes_bar(ui);
         let mut set_nullability = None;
+        let mut revert: Option<Vec<usize>> = None;
+        let table_name = self.browse.table.clone();
+        // Change positions per loaded column (rename, edit, drop); staged additions follow the real rows.
+        let column_changes = |name: &str| -> Vec<usize> {
+            self.changes.iter().enumerate().filter(|(_, change)| match change {
+                Change::RenameColumn { table, from: column, .. } | Change::AlterColumn { table, column, .. } | Change::DropColumn { table, column } => table == &table_name && column == name,
+                _ => false,
+            }).map(|(position, _)| position).collect()
+        };
+        let pending_adds: Vec<(usize, db::ColumnDefinition)> = self.changes.iter().enumerate().filter_map(|(position, change)| match change {
+            Change::AddColumn { table, definition } if table == &table_name => Some((position, definition.clone())),
+            _ => None,
+        }).collect();
+        let error_color = ui.visuals().error_fg_color;
         let mut start_rename = None;
         let mut finish_rename = false;
         let mut cancel_rename = false;
@@ -7099,17 +7144,34 @@ Right-click to inspect or remove individual changes",
                     let widths = body.widths().to_vec();
                     paint_grid_backdrop(body.ui_mut(), &widths);
                     let table_clip = body.ui_mut().clip_rect();
-                    body.rows(22.0, visible.len(), |mut row| {
+                    body.rows(22.0, visible.len() + pending_adds.len(), |mut row| {
+                        if row.index() >= visible.len() {
+                            let (position, definition) = &pending_adds[row.index() - visible.len()];
+                            row.set_hovered(false);
+                            row.set_selected(false);
+                            let green = Color32::from_rgb(90, 170, 90);
+                            let default = definition.default.as_ref().map(db::display).unwrap_or_default();
+                            row.col(|ui| paint_row_number(ui, "+"));
+                            for text in [format!("+ {}", definition.name), definition.data_type.clone(), (if definition.not_null { "NO" } else { "YES" }).into(), default, String::new()] {
+                                row.col(|ui| { schema_cell(ui, RichText::new(text).monospace().color(green)); });
+                            }
+                            row.response().context_menu(|ui| {
+                                if ui.button("Revert change").clicked() { revert = Some(vec![*position]); ui.close(); }
+                            });
+                            return;
+                        }
                         let index = visible[row.index()];
                         row.set_hovered(false);
                         row.set_selected(false);
+                        let group = column_changes(&self.columns[index].name);
+                        let dropped = group.iter().any(|position| matches!(self.changes[*position], Change::DropColumn { .. }));
                         let column = &self.columns[index];
                         let (preview, changed) =
                             column_preview(column, &self.browse.table, &self.changes);
                         row.col(|ui| {
                             paint_row_number(ui, &(index + 1).to_string());
                         });
-                        row.set_selected(self.selected_column == Some(index));
+                        row.set_selected(self.selected_columns.contains(&index) || self.selected_column == Some(index));
                         let (_, response) = row.col(|ui| {
                             let pending_name =
                                 self.changes.iter().find_map(|change| match change {
@@ -7150,9 +7212,11 @@ Right-click to inspect or remove individual changes",
                             if pending_name.is_some() {
                                 paint_cell_background(ui, table_clip, pending_fill(ui));
                             }
-                            let mut text =
-                                RichText::new(pending_name.unwrap_or(&column.name)).monospace();
-                            if pending_name.is_some() {
+                            let label = pending_name.map_or_else(|| column.name.clone(), |to| format!("{} → {to}", column.name));
+                            let mut text = RichText::new(label).monospace();
+                            if dropped {
+                                text = text.color(error_color).strikethrough();
+                            } else if !group.is_empty() {
                                 text = text.color(Color32::from_rgb(210, 150, 50));
                             }
                             schema_cell(ui, text);
@@ -7241,12 +7305,35 @@ Right-click to inspect or remove individual changes",
                                 ""
                             }));
                         });
-                        if primary_pressed(&row.response()) {
-                            self.selected_column = Some(index);
+                        let response = row.response();
+                        if primary_pressed(&response) {
+                            let modifiers = response.ctx.input(|input| input.modifiers);
+                            if modifiers.command {
+                                if !self.selected_columns.remove(&index) { self.selected_columns.insert(index); }
+                                // The anchor always names a selected row, so the inspector follows the set.
+                                self.selected_column = if self.selected_columns.contains(&index) { Some(index) } else { self.selected_columns.last().copied() };
+                            } else if modifiers.shift {
+                                let anchor = *self.selected_column.get_or_insert(index);
+                                self.selected_columns = (anchor.min(index)..=anchor.max(index)).collect();
+                            } else {
+                                self.selected_columns = [index].into();
+                                self.selected_column = Some(index);
+                            }
+                        }
+                        if !group.is_empty() {
+                            response.context_menu(|ui| {
+                                if ui.button("Revert change").clicked() { revert = Some(group); ui.close(); }
+                            });
                         }
                     });
                 });
         });
+        if let Some(group) = revert {
+            // Highest first so earlier positions stay valid.
+            for position in group.iter().rev() { self.changes.remove(*position); }
+            self.record_changes();
+            self.review = None;
+        }
         if cancel_rename {
             self.rename = None;
             self.rename_inline = false;
@@ -9279,6 +9366,7 @@ fn describe_change(change: &Change) -> Option<String> {
         ),
         Change::DropIndex { name, .. } => format!("Remove index {name}"),
         Change::RenameColumn { from, to, .. } => format!("Rename column {from} → {to}"),
+        Change::DropColumn { column, .. } => format!("Remove column {column}"),
         Change::AddColumn { definition, .. } => format!(
             "Add column {} {}{}{}",
             definition.name, definition.data_type,
@@ -12721,6 +12809,86 @@ mod review_recovery_tests {
         index_click(&ctx, &mut app, "by_b", egui::PointerButton::Secondary, PLAIN);
         index_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
         assert!(app.changes.is_empty());
+    }
+
+    fn structure_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>, held: egui::Modifiers) -> egui::FullOutput {
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(time), events, modifiers: held, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { app.structure(ui); }); })
+    }
+    fn structure_click(ctx: &egui::Context, app: &mut Rustable, label: &str, button: egui::PointerButton, modifiers: egui::Modifiers) {
+        structure_frame(ctx, app, vec![], PLAIN);
+        let output = structure_frame(ctx, app, vec![], PLAIN);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).center();
+        for pressed in [true, false] {
+            structure_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers }], modifiers);
+        }
+    }
+    fn structure_shows(ctx: &egui::Context, app: &mut Rustable, label: &str) -> bool {
+        structure_frame(ctx, app, vec![], PLAIN);
+        structure_frame(ctx, app, vec![], PLAIN).shapes.iter().any(|s| text_rect(&s.shape, label).is_some())
+    }
+    fn structure_app(changes: Vec<Change>, ctx: &egui::Context) -> Rustable {
+        let mut app = index_app(changes, ctx);
+        let column = |name: &str| crate::db::Column { name: name.into(), data_type: "TEXT".into(), not_null: false, default: String::new(), pk: false, generated: false };
+        app.columns = vec![column("id"), column("name"), column("email")];
+        app
+    }
+
+    #[test]
+    fn structure_shows_staged_rename_amber_and_right_click_reverts_it() {
+        let ctx = egui::Context::default();
+        let rename = Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() };
+        let mut app = structure_app(vec![rename], &ctx);
+        assert!(structure_shows(&ctx, &mut app, "name → full_name"), "old → new name cell");
+        assert!(structure_shows(&ctx, &mut app, "1 pending change") && structure_shows(&ctx, &mut app, "View changes"), "compact bar");
+        assert!(!structure_shows(&ctx, &mut app, "Review & apply…"), "big panel is gone");
+        structure_click(&ctx, &mut app, "name → full_name", egui::PointerButton::Secondary, PLAIN);
+        structure_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
+        assert!(app.changes.is_empty());
+    }
+
+    #[test]
+    fn structure_appends_pending_added_columns_and_reverts_them() {
+        let ctx = egui::Context::default();
+        let add = Change::AddColumn { table: "users".into(), definition: crate::db::ColumnDefinition { name: "age".into(), data_type: "INT".into(), not_null: true, default: None } };
+        let mut app = structure_app(vec![add], &ctx);
+        assert!(structure_shows(&ctx, &mut app, "+ age") && structure_shows(&ctx, &mut app, "INT"));
+        structure_click(&ctx, &mut app, "+ age", egui::PointerButton::Secondary, PLAIN);
+        structure_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
+        assert!(app.changes.is_empty());
+    }
+
+    #[test]
+    fn minus_column_stages_a_drop_for_every_selected_column() {
+        let ctx = egui::Context::default();
+        let rename = Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() };
+        let mut app = structure_app(vec![rename], &ctx);
+        structure_click(&ctx, &mut app, "id", PRIMARY, PLAIN);
+        structure_click(&ctx, &mut app, "name → full_name", PRIMARY, egui::Modifiers::COMMAND);
+        structure_click(&ctx, &mut app, "− Column", PRIMARY, PLAIN);
+        // A staged edit of a dropped column is replaced by the drop.
+        assert_eq!(app.changes, vec![
+            Change::DropColumn { table: "users".into(), column: "id".into() },
+            Change::DropColumn { table: "users".into(), column: "name".into() },
+        ]);
+    }
+
+    #[test]
+    fn minus_column_is_disabled_for_sqlite() {
+        let ctx = egui::Context::default();
+        let mut app = structure_app(vec![], &ctx);
+        app.engine = "SQLite".into();
+        structure_click(&ctx, &mut app, "id", PRIMARY, PLAIN);
+        structure_click(&ctx, &mut app, "− Column", PRIMARY, PLAIN);
+        assert!(app.changes.is_empty());
+    }
+
+    #[test]
+    fn dropped_column_is_described() {
+        assert_eq!(describe_change(&Change::DropColumn { table: "users".into(), column: "age".into() }).as_deref(), Some("Remove column age"));
     }
 
     fn staged_pair() -> Vec<Change> {

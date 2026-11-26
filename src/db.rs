@@ -1627,6 +1627,10 @@ pub enum Change {
         from: String,
         to: String,
     },
+    DropColumn {
+        table: String,
+        column: String,
+    },
 }
 impl Change {
     pub fn table(&self) -> &str {
@@ -1638,7 +1642,8 @@ impl Change {
             | Self::AlterColumn { table, .. }
             | Self::AddColumn { table, .. }
             | Self::Cell { table, .. }
-            | Self::RenameColumn { table, .. } => table,
+            | Self::RenameColumn { table, .. }
+            | Self::DropColumn { table, .. } => table,
         }
     }
 }

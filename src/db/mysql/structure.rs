@@ -243,6 +243,7 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
     let mut renamed: Vec<(String, String)> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
     let (mut drops, mut adds, mut indexes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dropped: Vec<String> = Vec::new();
     for change in changes {
         match change {
             Change::RenameColumn { from, to, .. } => {
@@ -271,6 +272,11 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
                 if let Some(value) = &definition.default { sql.push_str(&format!(" DEFAULT {}", literal(value, mode)?)); }
                 adds.push(sql);
             }
+            Change::DropColumn { column, .. } => {
+                if !original.contains(column) { return Err(format!("Column {column} no longer exists. Refresh the table.")); }
+                dropped.push(column.clone());
+                drops.push(format!("DROP COLUMN {}", identifier(column, "Column")?));
+            }
             Change::DropIndex { name, .. } => {
                 if name.eq_ignore_ascii_case("PRIMARY") { return Err("Change the primary key with SQL.".into()); }
                 drops.push(format!("DROP INDEX {}", identifier(name, "Index")?));
@@ -291,6 +297,9 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
             _ => return Err("Save data edits and structure changes separately.".into()),
         }
     }
+    if let Some(name) = touched.iter().find(|name| dropped.contains(name)) {
+        return Err(format!("Column {name} is dropped and also changed. Unstage one of the changes."));
+    }
     // CHANGE restates the full definition, so a rename and an edit of the same
     // column combine into one clause on every supported server version.
     let mut clauses = drops;
@@ -306,7 +315,7 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
 
 pub(super) fn is_structure_change(change: &Change) -> bool {
     matches!(change, Change::CreateIndex { .. } | Change::DropIndex { .. } | Change::AlterColumn { .. }
-        | Change::AddColumn { .. } | Change::RenameColumn { .. })
+        | Change::AddColumn { .. } | Change::RenameColumn { .. } | Change::DropColumn { .. })
 }
 
 pub(super) fn plan(driver: &mut MysqlDriver, changes: &[Change]) -> Result<ChangePlan, String> {
@@ -408,6 +417,17 @@ mod tests {
             Change::CreateIndex { table: "users".into(), name: "name_idx".into(), columns: vec![("name".into(), false), ("id".into(), true)], unique: true },
         ]).unwrap();
         assert_eq!(sql, "DROP INDEX `name_idx`, ADD UNIQUE INDEX `name_idx` (`name` ASC, `id` DESC)");
+    }
+
+    #[test]
+    fn dropped_columns_come_with_the_drops_and_never_with_edits() {
+        assert!(alter(&[Change::DropColumn { table: "users".into(), column: "missing".into() }]).is_err());
+        let sql = alter(&[Change::AddColumn { table: "users".into(), definition: ColumnDefinition { name: "x".into(), data_type: "INT".into(), not_null: false, default: None } },
+            Change::DropColumn { table: "users".into(), column: "score".into() }]).unwrap();
+        assert_eq!(sql, "DROP COLUMN `score`, ADD COLUMN `x` INT");
+        assert!(is_structure_change(&Change::DropColumn { table: "users".into(), column: "score".into() }));
+        assert!(alter(&[Change::DropColumn { table: "users".into(), column: "score".into() }, Change::RenameColumn { table: "users".into(), from: "score".into(), to: "points".into() }]).is_err());
+        assert!(alter(&[column_change("score", None, Some(false), None), Change::DropColumn { table: "users".into(), column: "score".into() }]).is_err());
     }
 
     #[test]
