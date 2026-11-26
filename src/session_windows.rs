@@ -750,7 +750,7 @@ fn rail_item(
 }
 
 #[cfg(test)]
-mod launcher_tests {
+pub(crate) mod launcher_tests {
     use super::*;
 
     fn test_window() -> SessionWindow {

@@ -7257,19 +7257,22 @@ Right-click to inspect or remove individual changes",
         if let Some(mut draft) = self.index_draft.take() {
             let mut open = true;
             let mut stage = false;
-            egui::Window::new(if draft.replaces.is_some() { "Edit index" } else { "Create index" })
-                .id(egui::Id::new((ctx.viewport_id(), "Create index")))
+            let mut close = false;
+            schema_dialog(ctx, if draft.replaces.is_some() { "Edit index" } else { "Create index" }, "Create index")
                 .open(&mut open)
-                .collapsible(false)
-                .default_width(460.0)
                 .show(ctx, |ui| {
-                    ui.strong(&draft.table);
-                    ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Table {}", draft.table)).weak());
+                    ui.add_space(6.0);
+                    egui::Grid::new("index-fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label("Name");
-                        ui.text_edit_singleline(&mut draft.name);
+                        ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
+                        ui.end_row();
+                        ui.label("Unique");
+                        ui.checkbox(&mut draft.unique, "Reject duplicate key values");
+                        ui.end_row();
                     });
-                    ui.checkbox(&mut draft.unique, "Unique · reject duplicate key values");
-                    ui.label("Index columns, in order");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Index columns, in order").strong());
                     let mut remove = None;
                     let mut movement = None;
                     let key_count = draft.keys.len();
@@ -7330,17 +7333,16 @@ Right-click to inspect or remove individual changes",
                     {
                         draft.keys.push((next.unwrap(), false));
                     }
-                    stage = ui
-                        .add_enabled(
-                            schema_editable
-                                && !self.safe
-                                && self.pending.is_none()
-                                && !draft.name.trim().is_empty()
-                                && !draft.keys.is_empty(),
-                            egui::Button::new(if draft.replaces.is_some() { "Stage index changes" } else { "Stage index" }),
-                        )
-                        .clicked();
+                    let (cancel, staged) = schema_dialog_footer(
+                        ui,
+                        if draft.replaces.is_some() { "Stage index changes" } else { "Stage index" },
+                        schema_editable && !self.safe && self.pending.is_none()
+                            && !draft.name.trim().is_empty() && !draft.keys.is_empty(),
+                    );
+                    stage = staged;
+                    if cancel { close = true; }
                 });
+            if close { open = false; }
             if stage {
                 if let Some(old) = &draft.replaces {
                     // One ALTER TABLE drops and re-creates it, so the edit is atomic.
@@ -7362,21 +7364,26 @@ Right-click to inspect or remove individual changes",
         if let Some(mut draft) = self.alter_column.take() {
             let mut open = true;
             let mut stage = false;
-            egui::Window::new("Edit column properties").id(egui::Id::new((ctx.viewport_id(), "Edit column properties"))).open(&mut open).collapsible(false).show(ctx,|ui| {
+            let mut close = false;
+            schema_dialog(ctx, "Edit column properties", "Edit column properties").open(&mut open).show(ctx,|ui| {
                 ui.strong(format!("{}.{}",draft.table,draft.column));
-                ui.label(if self.engine == "SQLite" { format!("SQLite will rebuild this table and validate existing rows. Review the migration with {}.", crate::icons::shortcut(ui.ctx(), false, "S")) } else { format!("Review ALTER TABLE statements with {}. Existing rows must satisfy the new type and constraints.", crate::icons::shortcut(ui.ctx(), false, "S")) });
-                egui::Grid::new("alter-column-fields").num_columns(2).show(ui,|ui| {
-                    ui.label("Data type"); ui.text_edit_singleline(&mut draft.data_type); ui.end_row();
+                ui.label(RichText::new(if self.engine == "SQLite" { format!("SQLite will rebuild this table and validate existing rows. Review the migration with {}.", crate::icons::shortcut(ui.ctx(), false, "S")) } else { format!("Review ALTER TABLE statements with {}. Existing rows must satisfy the new type and constraints.", crate::icons::shortcut(ui.ctx(), false, "S")) }).weak());
+                ui.add_space(6.0);
+                egui::Grid::new("alter-column-fields").num_columns(2).spacing([12.0, 8.0]).show(ui,|ui| {
+                    ui.label("Data type"); ui.add(egui::TextEdit::singleline(&mut draft.data_type).desired_width(f32::INFINITY)); ui.end_row();
                     ui.label("Required"); ui.checkbox(&mut draft.not_null,"NOT NULL"); ui.end_row();
                     ui.label("Default");
                     egui::ComboBox::from_id_salt("alter-default-kind").selected_text(["Keep existing","Remove default","NULL","Integer","Real","Text"][draft.default_kind]).show_ui(ui,|ui| {
                         for (i,label) in ["Keep existing","Remove default","NULL","Integer","Real","Text"].iter().enumerate() { ui.selectable_value(&mut draft.default_kind,i,*label); }
                     }); ui.end_row();
-                    if draft.default_kind >= 3 { ui.label("Default value"); ui.text_edit_singleline(&mut draft.default_text); ui.end_row(); }
+                    if draft.default_kind >= 3 { ui.label("Default value"); ui.add(egui::TextEdit::singleline(&mut draft.default_text).desired_width(f32::INFINITY)); ui.end_row(); }
                 });
                 if let Some(error) = &draft.error { ui.colored_label(Color32::from_rgb(220,100,90),error); }
-                stage = ui.add_enabled(schema_editable && !self.safe && self.pending.is_none(),egui::Button::new("Stage column changes")).clicked();
+                let (cancel, staged) = schema_dialog_footer(ui, "Stage column changes", schema_editable && !self.safe && self.pending.is_none());
+                stage = staged;
+                if cancel { close = true; }
             });
+            if close { open = false; }
             if stage {
                 match draft.change() {
                     Ok(change) => {
@@ -7407,20 +7414,21 @@ Right-click to inspect or remove individual changes",
         if let Some(mut draft) = self.add_column.take() {
             let mut open = true;
             let mut stage = false;
-            egui::Window::new("Add column")
-                .id(egui::Id::new((ctx.viewport_id(), "Add column")))
+            let mut close = false;
+            schema_dialog(ctx, "Add column", "Add column")
                 .open(&mut open)
-                .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("New column in {}", draft.table));
+                    ui.label(RichText::new(format!("New column in {}", draft.table)).weak());
+                    ui.add_space(6.0);
                     egui::Grid::new("new-column-fields")
                         .num_columns(2)
+                        .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("Name");
-                            ui.text_edit_singleline(&mut draft.name);
+                            ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
                             ui.end_row();
                             ui.label("Data type");
-                            ui.text_edit_singleline(&mut draft.data_type);
+                            ui.add(egui::TextEdit::singleline(&mut draft.data_type).desired_width(f32::INFINITY));
                             ui.end_row();
                             ui.label("Required");
                             ui.checkbox(&mut draft.not_null, "NOT NULL");
@@ -7443,7 +7451,7 @@ Right-click to inspect or remove individual changes",
                             ui.end_row();
                             if draft.default_kind >= 2 {
                                 ui.label("Default value");
-                                ui.text_edit_singleline(&mut draft.default_text);
+                                ui.add(egui::TextEdit::singleline(&mut draft.default_text).desired_width(f32::INFINITY));
                                 ui.end_row();
                             }
                         });
@@ -7453,13 +7461,11 @@ Right-click to inspect or remove individual changes",
                     if let Some(error) = &draft.error {
                         ui.colored_label(Color32::from_rgb(220, 100, 90), error);
                     }
-                    stage = ui
-                        .add_enabled(
-                            schema_editable && !self.safe && self.pending.is_none(),
-                            egui::Button::new("Stage column"),
-                        )
-                        .clicked();
+                    let (cancel, staged) = schema_dialog_footer(ui, "Stage column", schema_editable && !self.safe && self.pending.is_none());
+                    stage = staged;
+                    if cancel { close = true; }
                 });
+            if close { open = false; }
             if stage {
                 match draft.definition() {
                     Ok(definition) => {
@@ -7484,23 +7490,23 @@ Right-click to inspect or remove individual changes",
         {
             let mut open = true;
             let mut stage = false;
-            egui::Window::new("Rename column")
-                .id(egui::Id::new((ctx.viewport_id(), "Rename column")))
+            let mut close = false;
+            schema_dialog(ctx, "Rename column", "Rename column")
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(format!("Rename {}.{}", self.browse.table, from));
-                    ui.text_edit_singleline(&mut to);
-                    stage = ui
-                        .add_enabled(
-                            schema_editable
-                                && !self.safe
-                                && self.pending.is_none()
-                                && !to.trim().is_empty()
-                                && to != from,
-                            egui::Button::new("Stage rename"),
-                        )
-                        .clicked();
+                    ui.label(RichText::new(format!("Rename {}.{}", self.browse.table, from)).weak());
+                    ui.add_space(6.0);
+                    egui::Grid::new("rename-column-fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label("New name");
+                        ui.add(egui::TextEdit::singleline(&mut to).desired_width(f32::INFINITY));
+                        ui.end_row();
+                    });
+                    let (cancel, staged) = schema_dialog_footer(ui, "Stage rename",
+                        schema_editable && !self.safe && self.pending.is_none() && !to.trim().is_empty() && to != from);
+                    stage = staged;
+                    if cancel { close = true; }
                 });
+            if close { open = false; }
             if stage {
                 self.changes.retain(|c| !matches!(c, Change::RenameColumn { table, from: old, .. } if table == &self.browse.table && old == &from));
                 self.changes.push(Change::RenameColumn {
@@ -9031,6 +9037,32 @@ fn paint_arrow(ui: &egui::Ui, rect: egui::Rect, descending: bool, color: Color32
         ],
         stroke,
     ));
+}
+
+const SCHEMA_DIALOG_WIDTH: f32 = 560.0;
+
+/// Schema editors open centered in the window at a comfortable fixed width.
+fn schema_dialog(ctx: &egui::Context, title: &str, id: &str) -> egui::Window<'static> {
+    egui::Window::new(title.to_owned())
+        .id(egui::Id::new((ctx.viewport_id(), id.to_owned())))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .min_width(SCHEMA_DIALOG_WIDTH)
+        .max_width(SCHEMA_DIALOG_WIDTH)
+}
+
+/// Right-aligned footer: plain Cancel, then the stage action as the primary button.
+/// Returns (cancel, stage).
+fn schema_dialog_footer(ui: &mut egui::Ui, label: &str, enabled: bool) -> (bool, bool) {
+    ui.add_space(10.0);
+    ui.separator();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let height = crate::controls::BUTTON_HEIGHT;
+        let stage = ui.add_enabled(enabled, crate::controls::primary_button(ui, label).min_size(egui::vec2(120.0, height))).clicked();
+        let cancel = ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, height))).clicked();
+        (cancel, stage)
+    }).inner
 }
 
 fn arrow_button(ui: &mut egui::Ui, descending: bool, label: &str) -> egui::Response {
@@ -12254,6 +12286,39 @@ mod review_recovery_tests {
             _ => None,
         }
     }
+    #[test]
+    fn schema_dialog_is_centered_and_wide_enough() {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_preferences(&ctx, Preferences::default());
+        app.connections = false;
+        // An editable base table with Safe mode off, so the stage action is enabled.
+        app.engine = "SQLite".into();
+        app.safe = false;
+        app.pending = None;
+        app.browse.table = "users".into();
+        app.objects = vec![Object { schema: None, display_name: None, metadata_error: None, columns: Vec::new(),
+            name: "users".into(), kind: "table".into(), ddl: String::new() }];
+        app.index_draft = Some(IndexDraft { table: "users".into(), name: "users_id_idx".into(),
+            available_columns: vec!["id".into(), "name".into()], keys: vec![("id".into(), false)],
+            unique: false, replaces: None });
+        let mut shapes = Vec::new();
+        for frame in 0..4 {
+            shapes = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                time: Some(frame as f64), ..Default::default()
+            }, |ctx| app.windows(ctx)).shapes;
+        }
+        let title = shapes.iter().find_map(|shape| text_rect(&shape.shape, "Create index")).expect("dialog title");
+        assert!((title.center().x - 960.0).abs() < 40.0, "title at x={}", title.center().x);
+        assert!((title.center().y - 540.0).abs() < 300.0, "dialog should be vertically centered, title at y={}", title.center().y);
+        let cancel = shapes.iter().find_map(|shape| text_rect(&shape.shape, "Cancel")).expect("Cancel button");
+        let stage = shapes.iter().find_map(|shape| text_rect(&shape.shape, "Stage index")).expect("Stage button");
+        assert!(stage.right() - title.center().x > 240.0, "dialog should be at least ~520px wide");
+        assert!((cancel.center().y - stage.center().y).abs() < 1.0 && stage.left() > cancel.right(), "footer: Cancel then Stage");
+        assert!(crate::session_windows::launcher_tests::filled_behind(&shapes, "Stage index", ctx.style().visuals.selection.bg_fill),
+            "the stage action is the primary button");
+    }
+
     #[test]
     fn review_actions_share_a_footer_with_save_on_the_right() {
         for width in [640.0, 1440.0] {
