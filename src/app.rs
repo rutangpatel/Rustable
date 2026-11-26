@@ -7706,7 +7706,10 @@ Right-click to inspect or remove individual changes",
                 if cancel { close = true; }
             });
             if close { open = false; }
-            if stage {
+            if stage && self.column_drop_staged(&draft.column) {
+                draft.error = Some("Revert the drop to edit this column".into());
+                self.alter_column = Some(draft);
+            } else if stage {
                 match draft.change() {
                     Ok(change) => {
                         self.changes.retain(|c|!matches!(c,Change::AlterColumn {table,column,..} if table == &draft.table && column == &draft.column));
@@ -7829,7 +7832,9 @@ Right-click to inspect or remove individual changes",
                     if cancel { close = true; }
                 });
             if close { open = false; }
-            if stage {
+            if stage && self.column_drop_staged(&from) {
+                self.error = Some("Revert the drop to edit this column".into());
+            } else if stage {
                 self.changes.retain(|c| !matches!(c, Change::RenameColumn { table, from: old, .. } if table == &self.browse.table && old == &from));
                 self.changes.push(Change::RenameColumn {
                     table: self.browse.table.clone(),
@@ -12906,6 +12911,37 @@ mod review_recovery_tests {
         app.rename = Some(("name".into(), "other".into()));
         app.rename_inline = true;
         assert!(!app.finish_inline_rename());
+        assert_eq!(app.changes, vec![drop]);
+    }
+
+    fn dialog_click(ctx: &egui::Context, app: &mut Rustable, label: &str) {
+        let mut run = |app: &mut Rustable, events: Vec<egui::Event>| {
+            let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| app.windows(ctx))
+        };
+        run(app, vec![]);
+        let output = run(app, vec![]);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).center();
+        for pressed in [true, false] {
+            run(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: PRIMARY, pressed, modifiers: PLAIN }]);
+        }
+    }
+
+    #[test]
+    fn open_rename_and_alter_dialogs_refuse_to_stage_for_a_dropped_column() {
+        let ctx = egui::Context::default();
+        let drop = Change::DropColumn { table: "users".into(), column: "name".into() };
+        let mut app = structure_app(vec![drop.clone()], &ctx);
+        app.rename = Some(("name".into(), "other".into()));
+        app.rename_inline = false;
+        dialog_click(&ctx, &mut app, "Stage rename");
+        assert_eq!(app.changes, vec![drop.clone()]);
+        app.alter_column = Some(AlterDraft { table: "users".into(), column: "name".into(), data_type: "TEXT".into(), original_type: "TEXT".into(),
+            not_null: true, original_not_null: false, default_kind: 0, default_text: String::new(), error: None });
+        dialog_click(&ctx, &mut app, "Stage column changes");
         assert_eq!(app.changes, vec![drop]);
     }
 

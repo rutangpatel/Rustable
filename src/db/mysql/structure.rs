@@ -184,6 +184,15 @@ fn column(segment: &[Token]) -> Result<ColumnSql, String> {
 
 /// Column definitions of a SHOW CREATE TABLE statement, in table order.
 fn columns(ddl: &str, mode: Mode) -> Result<Vec<ColumnSql>, String> {
+    segments(ddl, mode)?.into_iter()
+        // Keys and constraints start with a keyword; columns with a quoted name.
+        .filter(|segment| matches!(segment.first(), Some(Token::Word(word)) if word.quote_style == Some('`')))
+        .map(|segment| column(&segment))
+        .collect()
+}
+
+/// The comma-separated top-level definitions inside the table's parentheses, leading spaces removed.
+fn segments(ddl: &str, mode: Mode) -> Result<Vec<Vec<Token>>, String> {
     let parsed = tokens(ddl, mode)?;
     let start = parsed.iter().position(|t| *t == Token::LParen).ok_or("Incomplete table definition")?;
     let mut depth = 0usize;
@@ -197,12 +206,7 @@ fn columns(ddl: &str, mode: Mode) -> Result<Vec<ColumnSql>, String> {
         }
         segments.last_mut().unwrap().push(token.clone());
     }
-    segments.into_iter()
-        .map(|segment| segment.into_iter().skip_while(is_space).collect::<Vec<_>>())
-        // Keys and constraints start with a keyword; columns with a quoted name.
-        .filter(|segment| matches!(segment.first(), Some(Token::Word(word)) if word.quote_style == Some('`')))
-        .map(|segment| column(&segment))
-        .collect()
+    Ok(segments.into_iter().map(|segment| segment.into_iter().skip_while(is_space).collect()).collect())
 }
 
 fn alter_column(column: &mut ColumnSql, data_type_change: &Option<String>, not_null: &Option<bool>,
@@ -236,13 +240,25 @@ fn alter_column(column: &mut ColumnSql, data_type_change: &Option<String>, not_n
     Ok(())
 }
 
-/// Column names of the `PRIMARY KEY (...)` line of `SHOW CREATE TABLE` output.
-fn primary_key_columns(ddl: &str) -> Vec<String> {
-    let Some(start) = ddl.find("PRIMARY KEY (") else { return Vec::new() };
-    let rest = &ddl[start + "PRIMARY KEY (".len()..];
-    let list = rest.split(')').next().unwrap_or("");
-    // Prefix lengths such as `name`(10) contain a ')' only after the name, which is already captured.
-    list.split('`').skip(1).step_by(2).map(|name| name.replace("``", "`")).collect()
+/// Column names of the table's PRIMARY KEY, read with the same tokenizer as the column definitions.
+fn primary_key_columns(ddl: &str, mode: Mode) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for segment in segments(ddl, mode)? {
+        let mut words = segment.iter().filter(|t| !is_space(t));
+        let unquoted = |t: Option<&Token>, expected: &str| matches!(t, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected));
+        if !(unquoted(words.next(), "PRIMARY") && unquoted(words.next(), "KEY")) { continue; }
+        let mut depth = 0usize;
+        for token in segment.iter().skip_while(|t| **t != Token::LParen) {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen => { depth -= 1; if depth == 0 { break; } }
+                // Prefix lengths are numbers, not quoted names.
+                Token::Word(word) if word.quote_style == Some('`') => names.push(word.value.replace("``", "`")),
+                _ => {}
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Builds `ALTER TABLE` clauses for one table from its current definition.
@@ -283,7 +299,7 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
             }
             Change::DropColumn { column, .. } => {
                 if !original.contains(column) { return Err(format!("Column {column} no longer exists. Refresh the table.")); }
-                if primary_key_columns(ddl).contains(column) { return Err("Change the primary key with SQL.".into()); }
+                if primary_key_columns(ddl, mode)?.contains(column) { return Err("Change the primary key with SQL.".into()); }
                 dropped.push(column.clone());
                 drops.push(format!("DROP COLUMN {}", identifier(column, "Column")?));
             }
@@ -438,6 +454,15 @@ mod tests {
         assert!(is_structure_change(&Change::DropColumn { table: "users".into(), column: "score".into() }));
         assert!(alter(&[Change::DropColumn { table: "users".into(), column: "score".into() }, Change::RenameColumn { table: "users".into(), from: "score".into(), to: "points".into() }]).is_err());
         assert!(alter(&[column_change("score", None, Some(false), None), Change::DropColumn { table: "users".into(), column: "score".into() }]).is_err());
+    }
+
+    #[test]
+    fn primary_key_detection_survives_quotes_parens_and_comments() {
+        let ddl = "CREATE TABLE `t` (\n  `a``b)` int(11) NOT NULL,\n  `c` int(11) NOT NULL COMMENT 'PRIMARY KEY (`c`) fake',\n  `d` varchar(20) NOT NULL,\n  PRIMARY KEY (`a``b)`,`d`(10))\n) ENGINE=InnoDB";
+        let drop = |column: &str| table_clauses(ddl, &[&Change::DropColumn { table: "t".into(), column: column.into() }], Mode::default());
+        assert_eq!(drop("a`b)").unwrap_err(), "Change the primary key with SQL.");
+        assert_eq!(drop("d").unwrap_err(), "Change the primary key with SQL.");
+        assert_eq!(drop("c").unwrap(), ["DROP COLUMN `c`"]);
     }
 
     #[test]
