@@ -512,6 +512,80 @@ impl ColumnDraft {
     }
 }
 
+/// One row of the "New table" column grid.
+#[derive(Clone, Debug, PartialEq)]
+struct NewTableColumn {
+    name: String,
+    data_type: String,
+    not_null: bool,
+    /// Blank: no default. `NULL`, a number, or else text, taken literally.
+    default: String,
+    pk: bool,
+}
+impl NewTableColumn {
+    fn default_value(&self) -> Option<Value> {
+        let text = self.default.trim();
+        if text.is_empty() { None }
+        else if text.eq_ignore_ascii_case("null") { Some(Value::Null) }
+        else if let Ok(number) = text.parse::<i64>() { Some(Value::Integer(number)) }
+        else if let Ok(number) = text.parse::<f64>() && number.is_finite() { Some(Value::Real(number)) }
+        else { Some(Value::Text(self.default.clone())) }
+    }
+}
+
+struct NewTableDraft {
+    name: String,
+    columns: Vec<NewTableColumn>,
+    error: Option<String>,
+}
+impl NewTableDraft {
+    fn new(engine: &str) -> Self {
+        let data_type = match engine { "PostgreSQL" => "integer", "SQLite" => "INTEGER", _ => "INT" };
+        Self { name: String::new(), error: None,
+            columns: vec![NewTableColumn { name: "id".into(), data_type: data_type.into(), not_null: true, default: String::new(), pk: true }] }
+    }
+    /// The change to stage for the table key `table`; the same checks the drivers repeat at review.
+    fn change(&self, table: String) -> Result<Change, String> {
+        if self.name.trim().is_empty() { return Err("Enter a table name.".into()); }
+        let change = Change::CreateTable {
+            table,
+            columns: self.columns.iter().map(|c| db::ColumnDefinition {
+                name: c.name.trim().to_owned(), data_type: c.data_type.trim().to_owned(), not_null: c.not_null || c.pk, default: c.default_value() }).collect(),
+            primary_key: self.columns.iter().filter(|c| c.pk).map(|c| c.name.trim().to_owned()).collect(),
+        };
+        db::validate_table_changes(std::slice::from_ref(&change))?;
+        Ok(change)
+    }
+}
+
+struct RenameTableDraft {
+    /// The catalog key the change is staged under.
+    table: String,
+    current: String,
+    to: String,
+    error: Option<String>,
+}
+
+/// Client-side DDL for the dialog: a convenience view of what is staged. The reviewed plan is authoritative.
+fn new_table_preview(engine: &str, sql_name: &str, columns: &[NewTableColumn]) -> String {
+    let mysql = matches!(engine, "MySQL" | "MariaDB");
+    let quote = |name: &str| if mysql { format!("`{}`", name.replace('`', "``")) } else { format!("\"{}\"", name.replace('"', "\"\"")) };
+    let mut lines: Vec<String> = columns.iter().map(|c| {
+        let mut line = format!("{} {}", quote(c.name.trim()), c.data_type.trim());
+        if c.not_null || c.pk { line.push_str(" NOT NULL"); }
+        match c.default_value() {
+            None => {}
+            Some(Value::Text(text)) => line.push_str(&format!(" DEFAULT '{}'", text.replace('\'', "''"))),
+            Some(Value::Null) => line.push_str(" DEFAULT NULL"),
+            Some(value) => line.push_str(&format!(" DEFAULT {}", db::display(&value))),
+        }
+        line
+    }).collect();
+    let keys: Vec<String> = columns.iter().filter(|c| c.pk).map(|c| quote(c.name.trim())).collect();
+    if !keys.is_empty() { lines.push(format!("PRIMARY KEY ({})", keys.join(", "))); }
+    format!("CREATE TABLE {sql_name} (\n  {}\n){};", lines.join(",\n  "), if mysql { " ENGINE=InnoDB" } else { "" })
+}
+
 pub struct Rustable {
     #[cfg(unix)]
     matrix: Option<crate::matrix::Bridge>,
@@ -628,6 +702,8 @@ pub struct Rustable {
     add_column: Option<ColumnDraft>,
     alter_column: Option<AlterDraft>,
     index_draft: Option<IndexDraft>,
+    new_table: Option<NewTableDraft>,
+    table_rename: Option<RenameTableDraft>,
     files_tx: mpsc::Sender<FileAction>,
     files_rx: mpsc::Receiver<FileAction>,
     frame_ms: f32,
@@ -1114,6 +1190,63 @@ impl Rustable {
         }
     }
 
+    /// Tables are created and renamed through staged changes, which need Safe mode off like every structure edit.
+    fn can_stage_tables(&self) -> bool {
+        self.supports_table_export() && !self.safe
+    }
+
+    /// The catalog key a new table is staged under: PostgreSQL keys carry the selected schema.
+    fn new_table_key(&self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() { return Err("Enter a table name.".into()); }
+        if self.engine == "PostgreSQL" {
+            let schema = self.schemas.selected.as_deref().ok_or("Choose a schema first.")?;
+            return Ok(format!("\"{}\".\"{}\"", schema.replace('"', "\"\""), name.replace('"', "\"\"")));
+        }
+        Ok(name.to_owned())
+    }
+
+    fn new_table_sql_name(&self, name: &str) -> String {
+        let name = name.trim();
+        match self.new_table_key(name) {
+            Ok(key) if self.engine == "PostgreSQL" => key,
+            _ if matches!(self.engine.as_str(), "MySQL" | "MariaDB") => format!("`{}`", name.replace('`', "``")),
+            _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        }
+    }
+
+    fn stage_new_table(&mut self, draft: &NewTableDraft) -> Result<(), String> {
+        let key = self.new_table_key(&draft.name)?;
+        let taken = self.objects.iter().any(|o| o.name.eq_ignore_ascii_case(&key))
+            || self.changes.iter().any(|c| matches!(c, Change::CreateTable { table, .. } if table.eq_ignore_ascii_case(&key)));
+        if taken { return Err(format!("A table named {} already exists.", draft.name.trim())); }
+        if self.changes.iter().any(|c| !c.is_table_change()) {
+            return Err("Apply or discard the other staged changes first: tables are created and renamed on their own.".into());
+        }
+        let change = draft.change(key)?;
+        self.changes.push(change);
+        self.record_changes();
+        self.review = None;
+        Ok(())
+    }
+
+    fn stage_table_rename(&mut self, draft: &RenameTableDraft) -> Result<(), String> {
+        let to = draft.to.trim();
+        if self.objects.iter().any(|o| o.name != draft.table && o.display_name().eq_ignore_ascii_case(to)) {
+            return Err(format!("A table or view named {to} already exists."));
+        }
+        if self.changes.iter().any(|c| !c.is_table_change()) {
+            return Err("Apply or discard the other staged changes first: tables are created and renamed on their own.".into());
+        }
+        let change = Change::RenameTable { table: draft.table.clone(), to: to.to_owned() };
+        db::validate_table_changes(std::slice::from_ref(&change))?;
+        self.changes.retain(|c| !matches!(c, Change::RenameTable { table, .. } if table == &draft.table));
+        self.changes.push(change);
+        self.record_changes();
+        self.review = None;
+        Ok(())
+    }
+
     fn supports_table_export(&self) -> bool {
         matches!(self.engine.as_str(), "SQLite" | "PostgreSQL" | "MySQL" | "MariaDB")
     }
@@ -1337,6 +1470,8 @@ impl Rustable {
             add_column: None,
             alter_column: None,
             index_draft: None,
+            new_table: None,
+            table_rename: None,
             files_tx,
             files_rx,
             frame_ms: 0.0,
@@ -1600,6 +1735,8 @@ impl Rustable {
                     self.add_column = None;
                     self.alter_column = None;
                     self.index_draft = None;
+                    self.new_table = None;
+                    self.table_rename = None;
                     self.selected_column = None;
                     self.selected_columns.clear();
                     self.structure_search.clear();
@@ -2464,6 +2601,8 @@ impl Rustable {
             || self.add_column.is_some()
             || self.alter_column.is_some()
             || self.index_draft.is_some()
+            || self.new_table.is_some()
+            || self.table_rename.is_some()
             || self.csv_preview.is_some()
             || self.csv_review.is_some()
             || self.sidebar_export.is_some()
@@ -3321,6 +3460,9 @@ Right-click to inspect or remove individual changes",
                                     definition.data_type
                                 )
                             }
+                            Change::CreateTable { .. } | Change::RenameTable { .. } => {
+                                describe_change(change).unwrap_or_default()
+                            }
                         };
                         ui.label(description);
                     });
@@ -3537,6 +3679,16 @@ Right-click to inspect or remove individual changes",
                 let mut open = None;
                 let mut export = false;
                 let mut table_action = None;
+                let mut new_table = false;
+                let mut table_rename: Option<(String, String)> = None;
+                let can_create = self.can_stage_tables();
+                let create_hint = if self.safe { "Turn off Safe mode to stage table changes." } else { "Stage a new table; the SQL is reviewed before it runs." };
+                let new_table_item = |ui: &mut egui::Ui, new_table: &mut bool| {
+                    if ui.add_enabled(can_create, egui::Button::new("New table…")).on_hover_text(create_hint).on_disabled_hover_text(create_hint).clicked() {
+                        *new_table = true;
+                        ui.close();
+                    }
+                };
                 let can_modify = self.supports_table_export() && !self.safe_mode_active() && !self.has_pending_edits();
                 let can_export = self.supports_table_export() && !cfg!(target_arch = "wasm32");
                 enum CatalogRow<'a> {
@@ -3548,13 +3700,33 @@ Right-click to inspect or remove individual changes",
                     rows.push(CatalogRow::Heading(title, self.objects.iter().filter(|o| o.kind == kind).count()));
                     rows.extend(filter.ranked(self.objects.iter().filter(|o| o.kind == kind), |o| (o.display_name(), "")).into_iter().map(CatalogRow::Object));
                 }
+                // Registered before the rows, so rows and headings win the click and only free space opens this menu.
+                let free_space = ui.interact(ui.available_rect_before_wrap(), egui::Id::new("sidebar-free-space"), egui::Sense::click());
+                free_space.context_menu(|ui| {
+                    ui.set_style(ui.ctx().style());
+                    egui::containers::menu::menu_style(ui.style_mut());
+                    new_table_item(ui, &mut new_table);
+                });
                 egui::ScrollArea::vertical().id_salt(("object-list", &self.search)).show_rows(ui, 22.0, rows.len(), |ui, range| {
                     for row in &rows[range] {
                         let object = match row {
                             CatalogRow::Heading(title, count) => {
-                                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                                let (rect, heading) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
                                 ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER,
                                     format!("{title} ({count})"), egui::FontId::proportional(11.0), MUTED);
+                                if *title == "Tables" {
+                                    let plus = egui::Rect::from_center_size(rect.right_center() - egui::vec2(14.0, 0.0), egui::vec2(20.0, 20.0));
+                                    let response = ui.interact(plus, egui::Id::new("sidebar-new-table"), egui::Sense::click());
+                                    let color = if !can_create { MUTED.gamma_multiply(0.5) } else if response.hovered() { ui.visuals().strong_text_color() } else { MUTED };
+                                    ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(15.0), color);
+                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, can_create, "New table"));
+                                    if response.on_hover_text(create_hint).clicked() && can_create && self.pending.is_none() { new_table = true; }
+                                }
+                                heading.context_menu(|ui| {
+                                    ui.set_style(ui.ctx().style());
+                                    egui::containers::menu::menu_style(ui.style_mut());
+                                    new_table_item(ui, &mut new_table);
+                                });
                                 continue;
                             }
                             CatalogRow::Object(object) => object,
@@ -3641,6 +3813,13 @@ Right-click to inspect or remove individual changes",
                                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(1500));
                                 }
                                 ui.separator();
+                                new_table_item(ui, &mut new_table);
+                                if ui.add_enabled(count == 1 && object.kind == "table" && can_create, egui::Button::new("Rename table…"))
+                                    .on_hover_text(create_hint).on_disabled_hover_text(if self.safe { create_hint } else { "Select one table to rename it." }).clicked() {
+                                    table_rename = Some((object.name.clone(), object.display_name().to_owned()));
+                                    ui.close();
+                                }
+                                ui.separator();
                                 let label = if count > 1 { format!("Export {count} tables…") } else { "Export…".into() };
                                 if ui.add_enabled(can_export, egui::Button::new(label)).clicked() {
                                     self.sidebar_selection.context(&object.name);
@@ -3667,6 +3846,10 @@ Right-click to inspect or remove individual changes",
                     self.open_table(name);
                 }
                 if export { self.begin_sidebar_export(); }
+                if new_table && self.pending.is_none() { self.new_table = Some(NewTableDraft::new(&self.engine)); }
+                if let Some((table, current)) = table_rename {
+                    self.table_rename = Some(RenameTableDraft { table, to: current.clone(), current, error: None });
+                }
                 if let Some(action) = table_action { self.sidebar_table_action(action); }
             });
         if !compact { self.shared_preferences_dirty |=
@@ -4481,6 +4664,8 @@ Right-click to inspect or remove individual changes",
             || self.add_column.is_some()
             || self.alter_column.is_some()
             || self.index_draft.is_some()
+            || self.new_table.is_some()
+            || self.table_rename.is_some()
             || self.csv_preview.is_some()
             || self.csv_review.is_some()
             || self.sidebar_export.is_some()
@@ -6708,13 +6893,20 @@ Right-click to inspect or remove individual changes",
         }
     }
 
+    /// Whether the Changes tab lists this change: structure changes of the open table, and
+    /// table-level changes (create, rename) of any table, since a new table is never open.
+    fn listed_structure_change(&self, change: &Change) -> bool {
+        describe_change(change).is_some() && (change.table() == self.browse.table || change.is_table_change())
+    }
+
     /// Staged structure changes of the current table, as the change positions each stands for:
     /// an index edit is DropIndex immediately followed by CreateIndex on the same table, one change.
+    /// Other tables' create/rename changes follow, in staging order.
     fn structure_change_groups(&self) -> Vec<Vec<usize>> {
         let mut groups = Vec::new();
         let mut skip = None;
         for (index, change) in self.changes.iter().enumerate() {
-            if skip == Some(index) || change.table() != self.browse.table || describe_change(change).is_none() { continue; }
+            if skip == Some(index) || !self.listed_structure_change(change) { continue; }
             if let Change::DropIndex { table, .. } = change
                 && let Some(Change::CreateIndex { table: next, .. }) = self.changes.get(index + 1)
                 && next == table
@@ -6725,6 +6917,8 @@ Right-click to inspect or remove individual changes",
                 groups.push(vec![index]);
             }
         }
+        // Stable: the open table's own changes keep their order and come first.
+        groups.sort_by_key(|group| self.changes[group[0]].table() != self.browse.table);
         groups
     }
 
@@ -6738,7 +6932,7 @@ Right-click to inspect or remove individual changes",
 
     /// One line: how many structure changes are staged for this table, and a way to review them.
     fn pending_changes_bar(&mut self, ui: &mut egui::Ui) {
-        let count = self.structure_change_groups().len();
+        let count = self.structure_change_groups().iter().filter(|group| self.changes[group[0]].table() == self.browse.table).count();
         if count == 0 { return; }
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -6768,7 +6962,7 @@ Right-click to inspect or remove individual changes",
         let idle = self.pending.is_none();
         // Structure changes are reviewed and applied on their own: MySQL commits DDL
         // immediately, so a batch must not carry other tables' or row edits.
-        let separate = self.changes.iter().all(|change| change.table() == self.browse.table && describe_change(change).is_some());
+        let separate = self.changes.iter().all(|change| self.listed_structure_change(change));
         let (mut remove, mut discard, mut apply, mut preview) = (None, false, false, false);
         let current = self.table_structure_changes();
         egui::Frame::new()
@@ -6785,7 +6979,13 @@ Right-click to inspect or remove individual changes",
                     ui.weak("· nothing runs until you review and apply");
                 });
                 ui.add_space(4.0);
+                let mut other_tables = false;
                 for (indexes, text) in &staged {
+                    if !other_tables && self.changes[indexes[0]].table() != self.browse.table {
+                        other_tables = true;
+                        ui.add_space(2.0);
+                        ui.weak("Other tables");
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("•").color(Color32::from_rgb(210, 150, 50)));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6809,7 +7009,7 @@ Right-click to inspect or remove individual changes",
                             else { "Save or discard the other staged edits first: structure changes are applied on their own." })
                         .clicked();
                     discard = ui.add_enabled(idle, egui::Button::new("Discard all").min_size(egui::vec2(96.0, height)))
-                        .on_hover_text("Unstage every structure change for this table").clicked();
+                        .on_hover_text("Unstage every structure change listed here").clicked();
                     preview = ui.add_enabled(idle, egui::Button::new("Preview SQL").min_size(egui::vec2(104.0, height)))
                         .on_hover_text("Show the SQL for these changes without applying anything").clicked();
                 });
@@ -6835,8 +7035,9 @@ Right-click to inspect or remove individual changes",
             // Highest first so earlier positions stay valid.
             for index in indexes.iter().rev() { self.changes.remove(*index); }
         } else if discard {
-            let table = self.browse.table.clone();
-            self.changes.retain(|change| change.table() != table || describe_change(change).is_none());
+            let listed: Vec<bool> = self.changes.iter().map(|change| self.listed_structure_change(change)).collect();
+            let mut position = 0;
+            self.changes.retain(|_| { position += 1; !listed[position - 1] });
         }
         if remove.is_some() || discard {
             self.record_changes();
@@ -6850,9 +7051,9 @@ Right-click to inspect or remove individual changes",
         }
     }
 
-    /// The current table's staged structure changes, in staging order.
+    /// The structure changes the Changes tab lists (see `listed_structure_change`), in staging order.
     fn table_structure_changes(&self) -> Vec<Change> {
-        self.changes.iter().filter(|c| c.table() == self.browse.table && describe_change(c).is_some()).cloned().collect()
+        self.changes.iter().filter(|c| self.listed_structure_change(c)).cloned().collect()
     }
 
     fn changes_view(&mut self, ui: &mut egui::Ui) {
@@ -7525,6 +7726,8 @@ Right-click to inspect or remove individual changes",
         self.add_column = None;
         self.alter_column = None;
         self.index_draft = None;
+        self.new_table = None;
+        self.table_rename = None;
         self.status = "Changes discarded".into();
     }
 
@@ -7576,6 +7779,96 @@ Right-click to inspect or remove individual changes",
 
     fn windows(&mut self, ctx: &egui::Context) {
         let schema_editable = self.supports_schema_changes();
+        if let Some(mut draft) = self.new_table.take() {
+            let mut open = true;
+            let (mut stage, mut close) = (false, false);
+            let sql_name = self.new_table_sql_name(&draft.name);
+            let can_stage = self.can_stage_tables() && self.pending.is_none();
+            schema_dialog(ctx, "New table", "New table").open(&mut open).show(ctx, |ui| {
+                egui::Grid::new("new-table-name").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(f32::INFINITY));
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("Columns").strong());
+                let mut remove = None;
+                let single = draft.columns.len() == 1;
+                egui::ScrollArea::vertical().id_salt("new-table-columns").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::Grid::new("new-table-columns-grid").num_columns(6).spacing([8.0, 6.0]).show(ui, |ui| {
+                        for label in ["Name", "Type", "NOT NULL", "Default", "PK", ""] { ui.label(RichText::new(label).weak()); }
+                        ui.end_row();
+                        for (i, column) in draft.columns.iter_mut().enumerate() {
+                            ui.add(egui::TextEdit::singleline(&mut column.name).desired_width(110.0));
+                            ui.add(egui::TextEdit::singleline(&mut column.data_type).desired_width(100.0));
+                            let mut required = column.not_null || column.pk;
+                            if ui.add_enabled(!column.pk, egui::Checkbox::without_text(&mut required)).on_disabled_hover_text("Primary key columns are always NOT NULL").changed() {
+                                column.not_null = required;
+                            }
+                            ui.add(egui::TextEdit::singleline(&mut column.default).desired_width(90.0))
+                                .on_hover_text("Blank: no default. NULL, numbers and text are used literally.");
+                            ui.add(egui::Checkbox::without_text(&mut column.pk)).on_hover_text("Part of the primary key");
+                            if ui.add_enabled(!single, crate::icons::widget("x")).on_hover_text("Remove column").on_disabled_hover_text("A table needs at least one column").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                if let Some(i) = remove { draft.columns.remove(i); }
+                if draft.columns.len() < 64 && ui.button("+ Column").clicked() {
+                    draft.columns.push(NewTableColumn { name: String::new(), data_type: String::new(), not_null: false, default: String::new(), pk: false });
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("DDL preview · reviewed again before anything runs").weak());
+                let preview = new_table_preview(&self.engine, &sql_name, &draft.columns);
+                egui::ScrollArea::both().id_salt("new-table-preview").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(preview).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+                });
+                if self.safe { ui.colored_label(Color32::from_rgb(220, 100, 90), "Turn off Safe mode to stage table changes."); }
+                if let Some(error) = &draft.error { ui.colored_label(Color32::from_rgb(220, 100, 90), error); }
+                let (cancel, staged) = schema_dialog_footer(ui, "Stage table", can_stage && !draft.name.trim().is_empty());
+                stage = staged;
+                close = cancel;
+            });
+            if close { open = false; }
+            if stage {
+                match self.stage_new_table(&draft) {
+                    Ok(()) => {}
+                    Err(error) => { draft.error = Some(error); self.new_table = Some(draft); }
+                }
+            } else if open {
+                self.new_table = Some(draft);
+            }
+        }
+        if let Some(mut draft) = self.table_rename.take() {
+            let mut open = true;
+            let (mut stage, mut close) = (false, false);
+            let can_stage = self.can_stage_tables() && self.pending.is_none();
+            schema_dialog(ctx, "Rename table", "Rename table").open(&mut open).show(ctx, |ui| {
+                ui.label(RichText::new(format!("Table {}", draft.current)).weak());
+                ui.add_space(6.0);
+                egui::Grid::new("rename-table-fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("New name");
+                    ui.add(egui::TextEdit::singleline(&mut draft.to).desired_width(f32::INFINITY));
+                    ui.end_row();
+                });
+                if self.safe { ui.colored_label(Color32::from_rgb(220, 100, 90), "Turn off Safe mode to stage table changes."); }
+                if let Some(error) = &draft.error { ui.colored_label(Color32::from_rgb(220, 100, 90), error); }
+                let (cancel, staged) = schema_dialog_footer(ui, "Stage rename", can_stage && !draft.to.trim().is_empty() && draft.to.trim() != draft.current);
+                stage = staged;
+                close = cancel;
+            });
+            if close { open = false; }
+            if stage {
+                match self.stage_table_rename(&draft) {
+                    Ok(()) => {}
+                    Err(error) => { draft.error = Some(error); self.table_rename = Some(draft); }
+                }
+            } else if open {
+                self.table_rename = Some(draft);
+            }
+        }
         if let Some(mut draft) = self.index_draft.take() {
             let mut open = true;
             let mut stage = false;
@@ -9400,8 +9693,19 @@ fn describe_change(change: &Change) -> Option<String> {
             }
             format!("Change column {column}: {}", parts.join(", "))
         }
+        Change::CreateTable { table, columns, .. } => format!(
+            "Create table {} ({} column{})", plain_table_name(table), columns.len(), if columns.len() == 1 { "" } else { "s" }),
+        Change::RenameTable { table, to } => format!("Rename table {} → {to}", plain_table_name(table)),
         Change::InsertRow { .. } | Change::DeleteRow { .. } | Change::Cell { .. } => return None,
     })
+}
+
+/// A catalog table key for display: `"public"."users"` reads as `public.users`.
+fn plain_table_name(key: &str) -> String {
+    match key.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).and_then(|inner| inner.split_once("\".\"")) {
+        Some((schema, table)) => format!("{}.{}", schema.replace("\"\"", "\""), table.replace("\"\"", "\"")),
+        None => key.to_owned(),
+    }
 }
 
 const SCHEMA_DIALOG_WIDTH: f32 = 560.0;
@@ -12694,6 +12998,128 @@ mod review_recovery_tests {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
         assert_eq!(app.changes, vec![Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() }]);
+    }
+
+    fn create_orders() -> Change {
+        Change::CreateTable { table: "orders".into(), columns: vec![crate::db::ColumnDefinition { name: "id".into(), data_type: "INTEGER".into(),
+            not_null: true, default: None }], primary_key: vec!["id".into()] }
+    }
+    fn dialog_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>) -> egui::FullOutput {
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(time), events, ..Default::default()
+        }, |ctx| app.windows(ctx))
+    }
+    fn click_dialog_text(ctx: &egui::Context, app: &mut Rustable, label: &str) {
+        // A window is sized on its first frames and only then drawn.
+        for _ in 0..3 { dialog_frame(ctx, app, vec![]); }
+        let output = dialog_frame(ctx, app, vec![]);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown: {}", output.shapes.len())).center();
+        for pressed in [true, false] {
+            dialog_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+    fn shows_text(output: &egui::FullOutput, part: &str) -> bool {
+        fn walk(shape: &egui::Shape, part: &str) -> bool {
+            match shape {
+                egui::Shape::Text(s) => s.galley.job.text.contains(part),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, part)),
+                _ => false,
+            }
+        }
+        output.shapes.iter().any(|s| walk(&s.shape, part))
+    }
+    fn sqlite_app(ctx: &egui::Context, changes: Vec<Change>) -> Rustable {
+        let mut app = panel_app(ctx, changes);
+        app.engine = "SQLite".into();
+        app.objects = vec![Object { schema: None, display_name: None, metadata_error: None, columns: Vec::new(),
+            name: "users".into(), kind: "table".into(), ddl: String::new() }];
+        app
+    }
+
+    #[test]
+    fn table_changes_read_as_plain_sentences() {
+        assert_eq!(describe_change(&create_orders()).unwrap(), "Create table orders (1 column)");
+        assert_eq!(describe_change(&Change::RenameTable { table: "\"public\".\"users\"".into(), to: "people".into() }).unwrap(), "Rename table public.users → people");
+        assert_eq!(describe_change(&Change::RenameTable { table: "users".into(), to: "people".into() }).unwrap(), "Rename table users → people");
+    }
+
+    #[test]
+    fn new_table_preview_matches_the_engine_dialect() {
+        let columns = vec![
+            NewTableColumn { name: "id".into(), data_type: "INT".into(), not_null: true, default: String::new(), pk: true },
+            NewTableColumn { name: "note".into(), data_type: "VARCHAR(20)".into(), not_null: false, default: "it's".into(), pk: false },
+        ];
+        assert_eq!(new_table_preview("MySQL", "`t`", &columns), "CREATE TABLE `t` (\n  `id` INT NOT NULL,\n  `note` VARCHAR(20) DEFAULT 'it''s',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB;");
+        assert_eq!(new_table_preview("SQLite", "\"t\"", &columns[..1]), "CREATE TABLE \"t\" (\n  \"id\" INT NOT NULL,\n  PRIMARY KEY (\"id\")\n);");
+    }
+
+    #[test]
+    fn new_table_dialog_stages_a_create_table_and_refuses_taken_names() {
+        let ctx = egui::Context::default();
+        let mut app = sqlite_app(&ctx, vec![]);
+        let mut draft = NewTableDraft::new("SQLite");
+        draft.name = "users".into();
+        app.new_table = Some(draft);
+        click_dialog_text(&ctx, &mut app, "Stage table");
+        assert!(app.changes.is_empty() && app.new_table.as_ref().is_some_and(|d| d.error.is_some()), "an existing name is refused in place");
+        app.new_table.as_mut().unwrap().name = "orders".into();
+        dialog_frame(&ctx, &mut app, vec![]);
+        let output = dialog_frame(&ctx, &mut app, vec![]);
+        assert!(shows_text(&output, "CREATE TABLE \"orders\""), "live DDL preview");
+        click_dialog_text(&ctx, &mut app, "Stage table");
+        assert_eq!(app.changes, vec![create_orders()]);
+        assert!(app.new_table.is_none());
+    }
+
+    #[test]
+    fn rename_dialog_stages_a_rename() {
+        let ctx = egui::Context::default();
+        let mut app = sqlite_app(&ctx, vec![]);
+        app.table_rename = Some(RenameTableDraft { table: "users".into(), current: "users".into(), to: "people".into(), error: None });
+        click_dialog_text(&ctx, &mut app, "Stage rename");
+        assert_eq!(app.changes, vec![Change::RenameTable { table: "users".into(), to: "people".into() }]);
+        assert!(app.table_rename.is_none());
+    }
+
+    #[test]
+    fn staged_new_table_is_listed_and_applicable_from_another_tables_changes_tab() {
+        let ctx = egui::Context::default();
+        let mut app = sqlite_app(&ctx, vec![create_orders()]);
+        panel_frame(&ctx, &mut app, vec![]);
+        let output = panel_frame(&ctx, &mut app, vec![]);
+        assert!(shows_text(&output, "Create table orders (1 column)") && shows_text(&output, "Other tables"));
+        click_text(&ctx, &mut app, "Review & apply…");
+        assert!(app.pending.is_some(), "the reviewed SQL is requested for the new table even though another table is open");
+    }
+
+    #[test]
+    fn sidebar_plus_opens_the_new_table_dialog_only_when_staging_is_allowed() {
+        let ctx = egui::Context::default();
+        let mut app = sqlite_app(&ctx, vec![]);
+        let mut frame = |app: &mut Rustable, events: Vec<egui::Event>| {
+            let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                time: Some(time), events, ..Default::default()
+            }, |ctx| app.sidebar(ctx))
+        };
+        let mut press_plus = |app: &mut Rustable| {
+            frame(app, vec![]);
+            let output = frame(app, vec![]);
+            let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, "+")).expect("+ beside the Tables heading").center();
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+        };
+        app.safe = true;
+        press_plus(&mut app);
+        assert!(app.new_table.is_none(), "Safe mode blocks staging, so the dialog does not open");
+        app.safe = false;
+        press_plus(&mut app);
+        assert!(app.new_table.is_some());
     }
 
     fn panel_app(ctx: &egui::Context, changes: Vec<Change>) -> Rustable {

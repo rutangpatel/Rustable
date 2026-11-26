@@ -340,8 +340,29 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
 }
 
 pub(super) fn is_structure_change(change: &Change) -> bool {
-    matches!(change, Change::CreateIndex { .. } | Change::DropIndex { .. } | Change::AlterColumn { .. }
+    change.is_table_change() || matches!(change, Change::CreateIndex { .. } | Change::DropIndex { .. } | Change::AlterColumn { .. }
         | Change::AddColumn { .. } | Change::RenameColumn { .. } | Change::DropColumn { .. })
+}
+
+/// `CREATE TABLE` for a new InnoDB table; `qualified` is the quoted `schema`.`table`.
+fn create_table_sql(qualified: &str, columns: &[ColumnDefinition], primary_key: &[String], mode: Mode) -> Result<String, String> {
+    crate::db::validate_table_changes(&[Change::CreateTable { table: qualified.into(), columns: columns.to_vec(), primary_key: primary_key.to_vec() }])?;
+    let mut parts = Vec::new();
+    for definition in columns {
+        let mut sql = format!("{} {}", identifier(&definition.name, "Column")?, data_type(&definition.data_type, mode)?);
+        if definition.not_null { sql.push_str(" NOT NULL"); }
+        if let Some(value) = &definition.default { sql.push_str(&format!(" DEFAULT {}", literal(value, mode)?)); }
+        parts.push(sql);
+    }
+    if !primary_key.is_empty() {
+        parts.push(format!("PRIMARY KEY ({})", primary_key.iter().map(|name| quote(name)).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(format!("CREATE TABLE {qualified} ({}) ENGINE=InnoDB", parts.join(", ")))
+}
+
+fn rename_table_sql(schema: &str, from: &str, to: &str) -> Result<String, String> {
+    let to = identifier(to, "Table")?;
+    Ok(format!("RENAME TABLE {}.{} TO {}.{to}", quote(schema), quote(from), quote(schema)))
 }
 
 pub(super) fn plan(driver: &mut MysqlDriver, changes: &[Change]) -> Result<ChangePlan, String> {
@@ -349,7 +370,9 @@ pub(super) fn plan(driver: &mut MysqlDriver, changes: &[Change]) -> Result<Chang
     if !changes.iter().all(is_structure_change) {
         return Err("Save data edits and structure changes separately: MySQL commits structure changes immediately.".into());
     }
+    crate::db::validate_table_changes(changes)?;
     let schema = driver.schemas.selected.clone().ok_or("Choose a database first")?;
+    if changes.iter().any(Change::is_table_change) { return table_plan(driver, changes, &schema); }
     let mut tables: Vec<&str> = Vec::new();
     for change in changes { if !tables.contains(&change.table()) { tables.push(change.table()); } }
     let mut plan = ChangePlan::default();
@@ -367,8 +390,37 @@ pub(super) fn plan(driver: &mut MysqlDriver, changes: &[Change]) -> Result<Chang
     Ok(plan)
 }
 
+fn table_exists(driver: &mut MysqlDriver, schema: &str, table: &str) -> Result<bool, String> {
+    let row: Option<u8> = driver.with_connection(|conn| conn.exec_first(
+        "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", (schema, table)))?;
+    Ok(row.is_some())
+}
+
+/// Create/rename plans: one statement per table. A created table has no snapshot (the
+/// empty one means "must not exist at apply"); a renamed table is pinned to its definition.
+fn table_plan(driver: &mut MysqlDriver, changes: &[Change], schema: &str) -> Result<ChangePlan, String> {
+    let mut plan = ChangePlan::default();
+    for change in changes {
+        let qualified = format!("{}.{}", quote(schema), quote(change.table()));
+        let (sql, snapshot) = match change {
+            Change::CreateTable { table, columns, primary_key } => {
+                if table_exists(driver, schema, table)? { return Err(format!("A table named {table} already exists.")); }
+                (create_table_sql(&qualified, columns, primary_key, driver.mode)?, String::new())
+            }
+            Change::RenameTable { table, to } => {
+                if table_exists(driver, schema, to)? { return Err(format!("A table named {to} already exists.")); }
+                (rename_table_sql(schema, table, to)?, driver.edit_schema_snapshot(schema, table)?)
+            }
+            _ => return Err("Create and rename tables separately from other changes.".into()),
+        };
+        plan.schemas.push((qualified, snapshot));
+        plan.statements.push(PlannedStatement { sql, parameters: Vec::new(), expected_rows: None });
+    }
+    Ok(plan)
+}
+
 pub(super) fn is_structure_plan(plan: &ChangePlan) -> bool {
-    !plan.statements.is_empty() && plan.statements.iter().all(|s| s.sql.starts_with("ALTER TABLE "))
+    !plan.statements.is_empty() && plan.statements.iter().all(|s| ["ALTER TABLE ", "CREATE TABLE ", "RENAME TABLE "].iter().any(|p| s.sql.starts_with(p)))
 }
 
 pub(super) fn apply(driver: &mut MysqlDriver, plan: &ChangePlan) -> Result<(), String> {
@@ -385,7 +437,11 @@ pub(super) fn apply(driver: &mut MysqlDriver, plan: &ChangePlan) -> Result<(), S
     }
     for ((key, expected), statement) in plan.schemas.iter().zip(&plan.statements) {
         let (schema, table) = editing::snapshot_table(key)?;
-        if driver.edit_schema_snapshot(&schema, &table)? != *expected {
+        if statement.sql.starts_with("CREATE TABLE ") {
+            if !expected.is_empty() || table_exists(driver, &schema, &table)? {
+                return Err("A table with that name already exists. Refresh and review again.".into());
+            }
+        } else if driver.edit_schema_snapshot(&schema, &table)? != *expected {
             return Err("Table definition changed since review. Refresh and review again.".into());
         }
         driver.with_connection(|conn| conn.query_drop(&statement.sql))?;
@@ -480,5 +536,48 @@ mod tests {
         assert!(alter(&[Change::DropIndex { table: "users".into(), name: "PRIMARY".into() }]).is_err());
         assert!(alter(&[Change::CreateIndex { table: "users".into(), name: "x".into(), columns: vec![("missing".into(), false)], unique: false }]).is_err());
         assert!(alter(&[Change::DeleteRow { table: "users".into(), original: vec![] }]).is_err());
+    }
+    fn def(name: &str, data_type: &str, not_null: bool, default: Option<Value>) -> ColumnDefinition {
+        ColumnDefinition { name: name.into(), data_type: data_type.into(), not_null, default }
+    }
+
+    #[test]
+    fn create_table_restates_columns_and_primary_key() {
+        let columns = [def("id", "INT", true, None), def("na`me", "VARCHAR(80)", true, Some(Value::Text("x'y".into()))), def("n", "DECIMAL(10,2)", false, Some(Value::Integer(3)))];
+        let sql = create_table_sql("`app`.`t`", &columns, &["id".into()], Mode::default()).unwrap();
+        assert_eq!(sql, "CREATE TABLE `app`.`t` (`id` INT NOT NULL, `na``me` VARCHAR(80) NOT NULL DEFAULT 'x\\'y', `n` DECIMAL(10,2) DEFAULT 3, PRIMARY KEY (`id`)) ENGINE=InnoDB");
+        let keyless = create_table_sql("`app`.`t`", &columns[..1], &[], Mode::default()).unwrap();
+        assert_eq!(keyless, "CREATE TABLE `app`.`t` (`id` INT NOT NULL) ENGINE=InnoDB");
+    }
+
+    #[test]
+    fn create_table_rejects_unsafe_input() {
+        let one = |name: &str, ty: &str| create_table_sql("`a`.`t`", &[def(name, ty, false, None)], &[], Mode::default());
+        assert!(one("x", "INT; DROP TABLE t").is_err());
+        assert!(one("x", "INT NOT NULL").is_err());
+        assert!(one("", "INT").is_err());
+        assert!(create_table_sql("`a`.`t`", &[], &[], Mode::default()).is_err());
+        assert!(create_table_sql("`a`.`t`", &[def("x", "INT", false, None)], &["y".into()], Mode::default()).is_err());
+    }
+
+    #[test]
+    fn rename_table_is_one_qualified_statement() {
+        assert_eq!(rename_table_sql("app", "old`t", "new t").unwrap(), "RENAME TABLE `app`.`old``t` TO `app`.`new t`");
+        assert!(rename_table_sql("app", "a", "").is_err());
+        assert!(rename_table_sql("app", "a", &"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn table_statements_are_structure_plans() {
+        let create = Change::CreateTable { table: "t".into(), columns: vec![def("x", "INT", false, None)], primary_key: vec![] };
+        let rename = Change::RenameTable { table: "t".into(), to: "u".into() };
+        assert!(is_structure_change(&create) && is_structure_change(&rename));
+        let plan = |sql: &str| ChangePlan { statements: vec![PlannedStatement { sql: sql.into(), parameters: vec![], expected_rows: None }], ..Default::default() };
+        assert!(is_structure_plan(&plan("CREATE TABLE `a`.`t` (`x` INT) ENGINE=InnoDB")));
+        assert!(is_structure_plan(&plan("RENAME TABLE `a`.`t` TO `a`.`u`")));
+        assert!(!is_structure_plan(&plan("DROP TABLE `a`.`t`")));
+        // Other changes on a table being created or renamed are refused before any SQL is built.
+        let alter = column_change("name", None, Some(true), None);
+        assert!(crate::db::validate_table_changes(&[create, alter]).is_err());
     }
 }

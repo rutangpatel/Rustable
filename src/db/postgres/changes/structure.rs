@@ -119,7 +119,64 @@ fn reject_drop_conflicts(changes: &[Change]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Splits a table key, which must be exactly one quoted schema and one quoted name: `"public"."users"`.
+fn table_key(key: &str) -> Result<(&str, &str), String> {
+    static KEY: OnceLock<regex::Regex> = OnceLock::new();
+    let regex = KEY.get_or_init(|| regex::Regex::new(r#"^("(?:[^"]|"")+")\.("(?:[^"]|"")+")$"#).unwrap());
+    let parts = regex.captures(key).ok_or("Reload the schema before changing this table")?;
+    Ok((parts.get(1).unwrap().as_str(), parts.get(2).unwrap().as_str()))
+}
+fn create_table_sql(name: &str, columns: &[String], primary_key: &[String]) -> String {
+    let mut parts = columns.to_vec();
+    if !primary_key.is_empty() {
+        parts.push(format!("PRIMARY KEY ({})", primary_key.iter().map(|column| quote(column)).collect::<Vec<_>>().join(", ")));
+    }
+    format!("CREATE TABLE {name} ({});", parts.join(", "))
+}
+fn rename_table_sql(table: &str, to: &str) -> Result<String, String> {
+    Ok(format!("ALTER TABLE {table} RENAME TO {};", identifier(to)?))
+}
+fn relation_exists(client: &mut Client, name: &str) -> Result<bool, String> {
+    Ok(client.query_one("SELECT pg_catalog.to_regclass($1) IS NOT NULL", &[&name]).map_err(error)?.get(0))
+}
+/// Create and rename plans. A renamed table is pinned to its fingerprint; a created one
+/// needs no snapshot because CREATE TABLE fails if the name appeared in the meantime.
+fn plan_tables(driver: &mut PostgresDriver, changes: &[Change]) -> Result<ChangePlan, String> {
+    let renames: Vec<Change> = changes.iter().filter(|c| matches!(c, Change::RenameTable { .. })).cloned().collect();
+    let tables = metadata_tables(&mut driver.client, &renames, false)?;
+    let mut plan = ChangePlan::default();
+    for change in changes {
+        match change {
+            Change::CreateTable { table, columns, primary_key } => {
+                table_key(table)?;
+                if relation_exists(&mut driver.client, table)? { return Err(format!("A table or view named {} already exists", table.replace('"', ""))); }
+                let mut definitions = Vec::new();
+                for definition in columns {
+                    let name = identifier(&definition.name)?;
+                    let ty = resolve_type(&mut driver.client, &definition.data_type)?;
+                    guard(&mut plan, &ty);
+                    let default = definition.default.as_ref().map(|value| constant(value, &ty).map(|literal| format!(" DEFAULT {literal}"))).transpose()?.unwrap_or_default();
+                    definitions.push(format!("{name} {}{default}{}", ty.sql, if definition.not_null { " NOT NULL" } else { "" }));
+                }
+                push(&mut plan, create_table_sql(table, &definitions, primary_key));
+            }
+            Change::RenameTable { table, to } => {
+                let current = tables.get(table.as_str()).ok_or("Table no longer exists")?;
+                let (schema, _) = table_key(&current.name)?;
+                if relation_exists(&mut driver.client, &format!("{schema}.{}", identifier(to)?))? {
+                    return Err(format!("A table or view named {to} already exists"));
+                }
+                plan.schemas.push((current.name.clone(), current.fingerprint.clone()));
+                push(&mut plan, rename_table_sql(&current.name, to)?);
+            }
+            _ => return Err("Create and rename tables separately from other changes.".into()),
+        }
+    }
+    Ok(plan)
+}
 pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<ChangePlan, String> {
+    validate_table_changes(changes)?;
+    if changes.iter().any(Change::is_table_change) { return plan_tables(driver, changes); }
     reject_drop_conflicts(changes)?;
     let mut tables = metadata_tables(&mut driver.client, changes, false)?;
     let mut plan = ChangePlan {
@@ -319,6 +376,19 @@ pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn table_statements_quote_every_part() {
+        assert_eq!(create_table_sql("\"public\".\"t\"", &["\"id\" integer NOT NULL".into(), "\"n\" text".into()], &["id".into()]),
+            "CREATE TABLE \"public\".\"t\" (\"id\" integer NOT NULL, \"n\" text, PRIMARY KEY (\"id\"));");
+        assert_eq!(create_table_sql("\"s\".\"t\"", &["\"a\" text".into()], &[]), "CREATE TABLE \"s\".\"t\" (\"a\" text);");
+        assert_eq!(rename_table_sql("\"public\".\"t\"", "new \"name").unwrap(), "ALTER TABLE \"public\".\"t\" RENAME TO \"new \"\"name\";");
+        assert!(rename_table_sql("\"public\".\"t\"", "").is_err());
+    }
+    #[test]
+    fn a_new_table_key_is_one_quoted_schema_and_name() {
+        for good in ["\"public\".\"users\"", "\"a\"\"b\".\"c d\""] { assert!(table_key(good).is_ok(), "{good}"); }
+        for bad in ["users", "\"users\"", "\"a\".\"b\".\"c\"", "\"a\".\"b\"; DROP TABLE x", "\"a\".\"b", "\"a\".\"\"", "public.users"] { assert!(table_key(bad).is_err(), "{bad}"); }
+    }
     #[test]
     fn dropping_a_column_conflicts_with_editing_it() {
         let drop = |c: &str| Change::DropColumn { table: "t".into(), column: c.into() };

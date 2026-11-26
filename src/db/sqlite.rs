@@ -923,7 +923,68 @@ impl PageCursor {
     }
 }
 
+/// A declared type: words, sizes and spaces only, so it cannot carry other SQL.
+fn column_type(input: &str) -> Result<&str, String> {
+    let input = input.trim();
+    if input.is_empty() || !input.chars().all(|c| c.is_alphanumeric() || " _(),+-".contains(c)) {
+        return Err(format!("Data type {input:?} is not valid. Use a name such as INTEGER, TEXT or VARCHAR(80)."));
+    }
+    Ok(input)
+}
+fn table_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains(' ') || name.to_ascii_lowercase().starts_with("sqlite_") {
+        return Err("Choose a nonempty table name outside SQLite's reserved namespace.".into());
+    }
+    Ok(())
+}
+/// Create and rename plans. The schema version pins the whole batch; a renamed table is also pinned to its definition.
+fn plan_table_changes(conn: &Connection, changes: &[Change]) -> Result<ChangePlan, String> {
+    let mut plan = ChangePlan {
+        schema_version: Some(conn.pragma_query_value(None, "schema_version", |r| r.get(0)).map_err(|e| e.to_string())?),
+        ..Default::default()
+    };
+    let existing = objects(conn).map_err(|e| e.to_string())?;
+    let taken = |name: &str| existing.iter().any(|o| o.name.eq_ignore_ascii_case(name));
+    for change in changes {
+        let sql = match change {
+            Change::CreateTable { table, columns, primary_key } => {
+                table_name(table)?;
+                if taken(table) { return Err(format!("A table or view named {table} already exists")); }
+                let mut parts = Vec::new();
+                for definition in columns {
+                    let mut part = format!("{} {}", quote(&definition.name), column_type(&definition.data_type)?);
+                    if definition.not_null { part.push_str(" NOT NULL"); }
+                    if let Some(value) = &definition.default {
+                        if matches!(value, Value::Text(s) if s.contains(' ')) || matches!(value, Value::Real(v) if !v.is_finite()) {
+                            return Err("Schema defaults cannot contain NUL or non-finite numbers.".into());
+                        }
+                        let literal: String = conn.query_row("SELECT quote(?1)", [value], |row| row.get(0)).map_err(|e| e.to_string())?;
+                        part.push_str(&format!(" DEFAULT {literal}"));
+                    }
+                    parts.push(part);
+                }
+                if !primary_key.is_empty() {
+                    parts.push(format!("PRIMARY KEY ({})", primary_key.iter().map(|name| quote(name)).collect::<Vec<_>>().join(", ")));
+                }
+                format!("CREATE TABLE {} ({});", quote(table), parts.join(", "))
+            }
+            Change::RenameTable { table, to } => {
+                table_name(to)?;
+                let object = existing.iter().find(|o| o.name == *table && o.kind == "table").ok_or("Only existing tables can be renamed")?;
+                if taken(to) { return Err(format!("A table or view named {to} already exists")); }
+                plan.schemas.push((table.clone(), object.ddl.clone()));
+                format!("ALTER TABLE {} RENAME TO {};", quote(table), quote(to))
+            }
+            _ => return Err("Create and rename tables separately from other changes.".into()),
+        };
+        plan.statements.push(PlannedStatement { sql, parameters: vec![], expected_rows: None });
+    }
+    Ok(plan)
+}
+
 fn plan_changes(conn: &Connection, changes: &[Change]) -> Result<ChangePlan, String> {
+    validate_table_changes(changes)?;
+    if changes.iter().any(Change::is_table_change) { return plan_table_changes(conn, changes); }
     let mut plan = ChangePlan {
         // A changed trigger or index can alter a reviewed insert's effects even
         // when the table's CREATE statement is unchanged.
@@ -2339,6 +2400,44 @@ mod change_tests {
         let conn = connection();
         let drop = Change::DropColumn { table: "t".into(), column: "name".into() };
         assert_eq!(plan_changes(&conn, &[drop]).unwrap_err(), "Dropping columns is not supported for SQLite yet");
+    }
+    fn new_column(name: &str, data_type: &str, not_null: bool, default: Option<Value>) -> ColumnDefinition {
+        ColumnDefinition { name: name.into(), data_type: data_type.into(), not_null, default }
+    }
+    #[test]
+    fn created_table_is_quoted_validated_and_applied() {
+        let mut conn = connection();
+        let create = Change::CreateTable {
+            table: "new \"t".into(),
+            columns: vec![new_column("id", "INTEGER", true, None), new_column("label", "TEXT", true, Some(Value::Text("a'b".into())))],
+            primary_key: vec!["id".into()],
+        };
+        let plan = plan_changes(&conn, &[create.clone()]).unwrap();
+        assert_eq!(plan.statements[0].sql, "CREATE TABLE \"new \"\"t\" (\"id\" INTEGER NOT NULL, \"label\" TEXT NOT NULL DEFAULT 'a''b', PRIMARY KEY (\"id\"));");
+        apply_plan(&mut conn, &plan).unwrap();
+        let names: Vec<_> = columns(&conn, "new \"t").unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["id", "label"]);
+        // The name is taken now, by this table or by an existing one.
+        assert!(plan_changes(&conn, &[create]).is_err());
+        let taken = Change::CreateTable { table: "T".into(), columns: vec![new_column("x", "INTEGER", false, None)], primary_key: vec![] };
+        assert!(plan_changes(&conn, &[taken]).is_err());
+        let injected = Change::CreateTable { table: "u".into(), columns: vec![new_column("x", "INTEGER); DROP TABLE t; --", false, None)], primary_key: vec![] };
+        assert!(plan_changes(&conn, &[injected]).is_err());
+    }
+    #[test]
+    fn renamed_table_checks_source_target_and_staleness() {
+        let mut conn = connection();
+        let rename = |from: &str, to: &str| Change::RenameTable { table: from.into(), to: to.into() };
+        let plan = plan_changes(&conn, &[rename("t", "u v")]).unwrap();
+        assert_eq!(plan.statements[0].sql, "ALTER TABLE \"t\" RENAME TO \"u v\";");
+        assert!(plan_changes(&conn, &[rename("missing", "x")]).is_err());
+        assert!(plan_changes(&conn, &[rename("t", "T")]).is_err());
+        assert!(plan_changes(&conn, &[rename("t", "")]).is_err());
+        apply_plan(&mut conn, &plan).unwrap();
+        assert!(objects(&conn).unwrap().iter().any(|o| o.name == "u v"));
+        assert!(apply_plan(&mut conn, &plan).is_err(), "the reviewed plan is stale once applied");
+        let edit = cell(1, "name", Value::Text("x".into()));
+        assert!(plan_changes(&conn, &[rename("u v", "w"), edit]).is_err());
     }
     #[test]
     fn rename_is_quoted_and_stale_schema_invalidates_review() {

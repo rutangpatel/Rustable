@@ -1631,6 +1631,17 @@ pub enum Change {
         table: String,
         column: String,
     },
+    /// `table` is the new table's name, in the form the engine's catalog uses for tables.
+    CreateTable {
+        table: String,
+        columns: Vec<ColumnDefinition>,
+        primary_key: Vec<String>,
+    },
+    /// `table` is the current name; `to` is the new unqualified name.
+    RenameTable {
+        table: String,
+        to: String,
+    },
 }
 impl Change {
     pub fn table(&self) -> &str {
@@ -1643,9 +1654,59 @@ impl Change {
             | Self::AddColumn { table, .. }
             | Self::Cell { table, .. }
             | Self::RenameColumn { table, .. }
-            | Self::DropColumn { table, .. } => table,
+            | Self::DropColumn { table, .. }
+            | Self::CreateTable { table, .. }
+            | Self::RenameTable { table, .. } => table,
         }
     }
+    /// Creating or renaming a whole table: applied on its own, never with other edits.
+    pub fn is_table_change(&self) -> bool {
+        matches!(self, Self::CreateTable { .. } | Self::RenameTable { .. })
+    }
+}
+
+/// Engine-independent checks for a batch of CreateTable/RenameTable changes. Every driver
+/// calls this first; batches without table changes pass untouched.
+pub fn validate_table_changes(changes: &[Change]) -> Result<(), String> {
+    if !changes.iter().any(Change::is_table_change) { return Ok(()); }
+    if !changes.iter().all(Change::is_table_change) {
+        return Err("Create and rename tables separately from other changes. Apply or unstage the others first.".into());
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut claim = |name: &str| -> Result<(), String> {
+        let lower = name.to_lowercase();
+        if names.contains(&lower) { return Err(format!("The table name {name} is used more than once in the staged changes.")); }
+        names.push(lower);
+        Ok(())
+    };
+    for change in changes {
+        match change {
+            Change::CreateTable { table, columns, primary_key } => {
+                claim(table)?;
+                if columns.is_empty() { return Err("A table needs at least one column.".into()); }
+                let mut seen: Vec<String> = Vec::new();
+                for column in columns {
+                    if column.name.trim().is_empty() || column.data_type.trim().is_empty() {
+                        return Err("Every column needs a name and a data type.".into());
+                    }
+                    let lower = column.name.to_lowercase();
+                    if seen.contains(&lower) { return Err(format!("The column name {} is used twice.", column.name)); }
+                    seen.push(lower);
+                }
+                for (i, key) in primary_key.iter().enumerate() {
+                    if !columns.iter().any(|c| &c.name == key) { return Err(format!("Primary key column {key} is not in the table.")); }
+                    if primary_key[..i].contains(key) { return Err(format!("Primary key column {key} is listed twice.")); }
+                }
+            }
+            Change::RenameTable { table, to } => {
+                claim(table)?;
+                if to.trim().is_empty() { return Err("Enter the new table name.".into()); }
+                claim(to)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1949,4 +2010,32 @@ fn projected_columns<T: Clone>(columns: &[T], names: Option<&[String]>, name: im
         return Err("Include every primary-key column in the query result before editing.".into());
     }
     Ok(selected)
+}
+
+#[cfg(test)]
+mod table_change_tests {
+    use super::*;
+    fn column(name: &str) -> ColumnDefinition {
+        ColumnDefinition { name: name.into(), data_type: "INT".into(), not_null: false, default: None }
+    }
+    fn create(table: &str, columns: &[&str], key: &[&str]) -> Change {
+        Change::CreateTable { table: table.into(), columns: columns.iter().map(|c| column(c)).collect(), primary_key: key.iter().map(|k| k.to_string()).collect() }
+    }
+    #[test]
+    fn table_batches_are_checked_before_any_driver_runs() {
+        let rename = |from: &str, to: &str| Change::RenameTable { table: from.into(), to: to.into() };
+        assert!(validate_table_changes(&[create("t", &["a", "b"], &["a"]), rename("x", "y")]).is_ok());
+        // Only table-level changes may be batched together.
+        let cell = Change::DropColumn { table: "t".into(), column: "a".into() };
+        assert!(validate_table_changes(&[create("t", &["a"], &[]), cell.clone()]).is_err());
+        assert!(validate_table_changes(&[cell]).is_ok(), "batches without table changes are not this check's business");
+        assert!(validate_table_changes(&[create("t", &[], &[])]).is_err());
+        assert!(validate_table_changes(&[create("t", &["a", "A"], &[])]).is_err());
+        assert!(validate_table_changes(&[create("t", &["a", ""], &[])]).is_err());
+        assert!(validate_table_changes(&[create("t", &["a"], &["b"])]).is_err());
+        assert!(validate_table_changes(&[create("t", &["a"], &["a", "a"])]).is_err());
+        assert!(validate_table_changes(&[create("t", &["a"], &[]), create("T", &["a"], &[])]).is_err());
+        assert!(validate_table_changes(&[rename("a", "b"), create("B", &["a"], &[])]).is_err());
+        assert!(validate_table_changes(&[rename("a", " ")]).is_err());
+    }
 }
