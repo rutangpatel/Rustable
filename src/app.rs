@@ -35,6 +35,8 @@ mod query_library;
 mod query_monitor;
 #[path = "query_result_tabs.rs"]
 mod query_result_tabs;
+#[path = "explorer.rs"]
+mod explorer;
 #[path = "table_export.rs"]
 mod table_export;
 #[path = "table_tabs.rs"]
@@ -643,6 +645,10 @@ pub struct Rustable {
     table_display_name: Option<(String, String)>,
     objects: Vec<Object>,
     sidebar_selection: table_export::Selection,
+    sidebar_expanded: std::collections::HashSet<String>,
+    sidebar_cursor: Option<String>,
+    sidebar_keys: bool,
+    sidebar_scroll_to: Option<f32>,
     sidebar_export: Option<table_export::Dialog>,
     result_share: Option<result_share::Dialog>,
     sidebar_export_epoch: u64,
@@ -1828,6 +1834,10 @@ impl Rustable {
             csv_postgres_inserts: false,
             csv_review: None,
             sidebar_selection: Default::default(),
+            sidebar_expanded: Default::default(),
+            sidebar_cursor: None,
+            sidebar_keys: false,
+            sidebar_scroll_to: None,
             sidebar_export: None,
             result_share: None,
             sidebar_export_epoch: 0,
@@ -4091,11 +4101,59 @@ Right-click to inspect or remove individual changes",
                 enum CatalogRow<'a> {
                     Heading(&'static str, usize),
                     Object(&'a Object),
+                    Column(&'a Object, &'a db::Column),
                 }
                 let mut rows = Vec::with_capacity(self.objects.len() + 2);
                 for (kind, title) in [("table", "Tables"), ("view", "Views")] {
                     rows.push(CatalogRow::Heading(title, self.objects.iter().filter(|o| o.kind == kind).count()));
-                    rows.extend(filter.ranked(self.objects.iter().filter(|o| o.kind == kind), |o| (o.display_name(), "")).into_iter().map(CatalogRow::Object));
+                    for object in filter.ranked(self.objects.iter().filter(|o| o.kind == kind), |o| (o.display_name(), "")) {
+                        rows.push(CatalogRow::Object(object));
+                        // Only expanded tables contribute child rows, so large catalogs stay cheap.
+                        if self.sidebar_expanded.contains(&object.name) {
+                            rows.extend(object.columns.iter().map(|c| CatalogRow::Column(object, c)));
+                        }
+                    }
+                }
+                let keys: Vec<String> = rows.iter().filter_map(|row| match row {
+                    CatalogRow::Object(o) => Some(o.name.clone()),
+                    CatalogRow::Column(o, c) => Some(explorer::column_key(&o.name, &c.name)),
+                    CatalogRow::Heading(..) => None,
+                }).collect();
+                let mut generate: Option<(String, explorer::Generate)> = None;
+                let mut moved_to: Option<usize> = None;
+                let pressed_at = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+                if pressed_at.is_some_and(|pos| !ui.max_rect().contains(pos)) { self.sidebar_keys = false; }
+                if self.sidebar_keys && ui.ctx().memory(|m| m.focused()).is_none() && self.pending.is_none() {
+                    let (up, down, right, left, enter) = ui.input_mut(|i| {
+                        let none = egui::Modifiers::NONE;
+                        (i.consume_key(none, egui::Key::ArrowUp), i.consume_key(none, egui::Key::ArrowDown),
+                         i.consume_key(none, egui::Key::ArrowRight), i.consume_key(none, egui::Key::ArrowLeft),
+                         i.consume_key(none, egui::Key::Enter))
+                    });
+                    let cursor = self.sidebar_cursor.clone();
+                    let table_of = |key: &str| key.split('\0').next().unwrap_or(key).to_owned();
+                    if up || down {
+                        if let Some(at) = explorer::step(&keys, cursor.as_deref(), if down { 1 } else { -1 }) {
+                            let key = keys[at].clone();
+                            if !key.contains('\0') {
+                                self.sidebar_selection.click(&key, false, false, Vec::new);
+                            }
+                            self.sidebar_cursor = Some(key);
+                            moved_to = Some(at);
+                        }
+                    } else if let Some(key) = cursor.as_deref() {
+                        let table = table_of(key);
+                        let is_column = key.contains('\0');
+                        if right && !is_column && self.objects.iter().any(|o| o.name == table && !o.columns.is_empty()) {
+                            self.sidebar_expanded.insert(table);
+                        } else if left && is_column {
+                            self.sidebar_cursor = Some(table);
+                        } else if left {
+                            self.sidebar_expanded.remove(&table);
+                        } else if enter {
+                            open = Some(table);
+                        }
+                    }
                 }
                 // Registered before the rows, so rows and headings win the click and only free space opens this menu.
                 let free_space = ui.interact(ui.available_rect_before_wrap(), egui::Id::new("sidebar-free-space"), egui::Sense::click());
@@ -4104,9 +4162,38 @@ Right-click to inspect or remove individual changes",
                     egui::containers::menu::menu_style(ui.style_mut());
                     new_table_item(ui, &mut new_table);
                 });
-                egui::ScrollArea::vertical().id_salt(("object-list", &self.search)).show_rows(ui, 22.0, rows.len(), |ui, range| {
+                let mut scroll = egui::ScrollArea::vertical().id_salt(("object-list", &self.search));
+                if let Some(offset) = self.sidebar_scroll_to.take() { scroll = scroll.vertical_scroll_offset(offset); }
+                let scrolled = scroll.show_rows(ui, 22.0, rows.len(), |ui, range| {
                     for row in &rows[range] {
                         let object = match row {
+                            CatalogRow::Column(object, column) => {
+                                let key = explorer::column_key(&object.name, &column.name);
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+                                if !ui.is_rect_visible(rect) { continue; }
+                                let response = ui.interact(rect, egui::Id::new(("sidebar-column", &key)), egui::Sense::click());
+                                let active = self.sidebar_cursor.as_deref() == Some(key.as_str());
+                                if active { ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill); }
+                                let color = if active { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+                                ui.painter().with_clip_rect(rect).text(rect.left_center() + egui::vec2(40.0, 0.0), egui::Align2::LEFT_CENTER,
+                                    format!("{} : {}", column.name, column.data_type), egui::FontId::monospace(12.0), color);
+                                if column.pk {
+                                    ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "PK", egui::FontId::proportional(10.0), MUTED);
+                                }
+                                if primary_pressed(&response) {
+                                    self.sidebar_cursor = Some(key);
+                                    self.sidebar_keys = true;
+                                }
+                                response.context_menu(|ui| {
+                                    ui.set_style(ui.ctx().style());
+                                    egui::containers::menu::menu_style(ui.style_mut());
+                                    if ui.button("Copy Name").clicked() {
+                                        ui.ctx().copy_text(column.name.clone());
+                                        ui.close();
+                                    }
+                                });
+                                continue;
+                            }
                             CatalogRow::Heading(title, count) => {
                                 let (rect, heading) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
                                 ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER,
@@ -4147,6 +4234,15 @@ Right-click to inspect or remove individual changes",
                                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("export-row", &object.name)), rect));
                             }
                             paint_sidebar_item(ui, rect, object.display_name(), selected, changed);
+                            if !object.columns.is_empty() {
+                                let center = rect.left_center() + egui::vec2(5.0, 0.0);
+                                let points = if self.sidebar_expanded.contains(&object.name) {
+                                    vec![center + egui::vec2(-3.0, -1.5), center + egui::vec2(3.0, -1.5), center + egui::vec2(0.0, 2.5)]
+                                } else {
+                                    vec![center + egui::vec2(-1.5, -3.0), center + egui::vec2(-1.5, 3.0), center + egui::vec2(2.5, 0.0)]
+                                };
+                                ui.painter().add(egui::Shape::convex_polygon(points, MUTED, egui::Stroke::NONE));
+                            }
                             navigator::paint_object_icon(ui.painter(), rect.left_center() + egui::vec2(14.0, 0.0), &object.kind, 13.0);
                             let response = response.on_hover_text(match &object.schema {
                                 Some(schema) => format!("Schema: {schema}\n{}", object.name),
@@ -4174,6 +4270,13 @@ Right-click to inspect or remove individual changes",
                             if same_target_double_click(&response, egui::Id::new(("sidebar-table", &object.name)))
                                 && let Some(tab) = self.table_tabs.iter_mut().find(|tab| Some(tab.id) == self.active_table_tab && tab.browse.table == object.name) { tab.kept = true; }
                             if primary_pressed(&response) {
+                                self.sidebar_keys = true;
+                                self.sidebar_cursor = Some(object.name.clone());
+                                let chevron = response.interact_pointer_pos().is_some_and(|p| p.x < rect.left() + 11.0);
+                                if chevron && !object.columns.is_empty() {
+                                    if !self.sidebar_expanded.remove(&object.name) { self.sidebar_expanded.insert(object.name.clone()); }
+                                    return;
+                                }
                                 let modifiers = ui.input(|i| i.modifiers);
                                 if (modifiers.command || modifiers.shift) && self.sidebar_selection.names.is_empty() && self.view != View::Query && !self.browse.table.is_empty() {
                                     self.sidebar_selection.context(&self.browse.table);
@@ -4209,6 +4312,14 @@ Right-click to inspect or remove individual changes",
                                     ui.data_mut(|d| d.insert_temp(copy_id, now + 1.5));
                                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(1500));
                                 }
+                                ui.menu_button("Generate", |ui| {
+                                    for (label, what) in [("SELECT * … LIMIT 100", explorer::Generate::Select), ("INSERT template", explorer::Generate::Insert), ("DDL", explorer::Generate::Ddl)] {
+                                        if ui.add_enabled(count == 1, egui::Button::new(label)).clicked() {
+                                            generate = Some((object.name.clone(), what));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                                 ui.separator();
                                 new_table_item(ui, &mut new_table);
                                 if ui.add_enabled(count == 1 && object.kind == "table" && can_create, egui::Button::new("Rename table…"))
@@ -4244,6 +4355,25 @@ Right-click to inspect or remove individual changes",
                         });
                     }
                 });
+                if let Some(row) = moved_to {
+                    let height = 22.0 + ui.spacing().item_spacing.y;
+                    let (top, view) = (scrolled.state.offset.y, scrolled.inner_rect.height());
+                    let (start, end) = (row as f32 * height, row as f32 * height + height);
+                    if start < top { self.sidebar_scroll_to = Some(start); }
+                    else if end > top + view { self.sidebar_scroll_to = Some(end - view); }
+                    if self.sidebar_scroll_to.is_some() { ui.ctx().request_repaint(); }
+                }
+                if let Some((name, what)) = generate {
+                    match self.objects.iter().find(|o| o.name == name).ok_or_else(|| "Object not found".to_owned())
+                        .and_then(|o| explorer::generate(&self.engine, o, what)) {
+                        Ok(sql) => {
+                            let activate = self.finish_cell_edit();
+                            self.tabs.push(QueryTab::new(sql));
+                            if activate { self.activate_query(self.tabs.len() - 1); }
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
                 if let Some(name) = open {
                     self.open_table(name);
                 }
@@ -12542,6 +12672,60 @@ mod workspace_layout_tests {
                 println!("workspace selection {column_count} columns inspector={inspector}: CPU layout+tessellation p50={:.3} p95={:.3} ms", samples[samples.len()/2], samples[samples.len()*95/100]);
             }
         }
+    }
+
+    fn explorer_app(ctx: &egui::Context) -> Rustable {
+        let mut app = Rustable::with_preferences(ctx, Preferences::default());
+        app.pending = None;
+        let col = |name: &str, pk| db::Column { name: name.into(), data_type: "INTEGER".into(), not_null: false, default: String::new(), pk, generated: false };
+        app.objects = vec![Object {
+            name: "users".into(), kind: "table".into(), schema: None, display_name: None, metadata_error: None,
+            columns: vec![col("id", true), col("age", false)], ddl: String::new(),
+        }];
+        app
+    }
+    fn explorer_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>) -> Vec<String> {
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 600.0))),
+            time: Some(time), events, ..Default::default()
+        }, |ctx| app.sidebar(ctx));
+        let mut text = Vec::new();
+        for shape in output.shapes { text_positions(&shape.shape, &mut text); }
+        text.into_iter().map(|(t, _)| t).collect()
+    }
+    fn explorer_key(key: egui::Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]
+    }
+
+    #[test]
+    fn explorer_shows_columns_only_for_expanded_tables() {
+        let ctx = egui::Context::default();
+        let mut app = explorer_app(&ctx);
+        explorer_frame(&ctx, &mut app, vec![]);
+        assert!(!explorer_frame(&ctx, &mut app, vec![]).iter().any(|t| t == "id : INTEGER"));
+        app.sidebar_expanded.insert("users".into());
+        let shown = explorer_frame(&ctx, &mut app, vec![]);
+        assert!(shown.iter().any(|t| t == "id : INTEGER"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "age : INTEGER"));
+    }
+
+    #[test]
+    fn explorer_arrow_keys_expand_collapse_and_move_the_cursor() {
+        let ctx = egui::Context::default();
+        let mut app = explorer_app(&ctx);
+        app.sidebar_keys = true;
+        explorer_frame(&ctx, &mut app, vec![]);
+        explorer_frame(&ctx, &mut app, explorer_key(egui::Key::ArrowDown));
+        assert_eq!(app.sidebar_cursor.as_deref(), Some("users"));
+        explorer_frame(&ctx, &mut app, explorer_key(egui::Key::ArrowRight));
+        assert!(app.sidebar_expanded.contains("users"));
+        explorer_frame(&ctx, &mut app, explorer_key(egui::Key::ArrowDown));
+        assert_eq!(app.sidebar_cursor.as_deref(), Some(explorer::column_key("users", "id").as_str()));
+        explorer_frame(&ctx, &mut app, explorer_key(egui::Key::ArrowLeft));
+        assert_eq!(app.sidebar_cursor.as_deref(), Some("users"));
+        explorer_frame(&ctx, &mut app, explorer_key(egui::Key::ArrowLeft));
+        assert!(!app.sidebar_expanded.contains("users"));
     }
 
     #[test]

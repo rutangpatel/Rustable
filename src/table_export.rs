@@ -504,47 +504,10 @@ fn destructive_sql(engine: &str, action: Action, objects: &[&Object]) -> Result<
     if objects.is_empty() || objects.iter().any(|object| object.kind != "table") {
         return Err("Select one or more tables".into());
     }
-    let mysql = matches!(engine, "MySQL" | "MariaDB");
-    let quote = |value: &str| {
-        let delimiter = if mysql { '`' } else { '"' };
-        format!(
-            "{delimiter}{}{delimiter}",
-            value.replace(delimiter, &format!("{delimiter}{delimiter}"))
-        )
-    };
     let tables = objects
         .iter()
-        .map(|object| match engine {
-            "SQLite" => Ok(quote(&object.name)),
-            "PostgreSQL" => Ok(format!(
-                "{}.{}",
-                quote(
-                    object
-                        .schema
-                        .as_deref()
-                        .ok_or("Reload the schema before changing this table")?
-                ),
-                quote(
-                    object
-                        .display_name
-                        .as_deref()
-                        .ok_or("Reload the schema before changing this table")?
-                )
-            )),
-            "MySQL" | "MariaDB" => Ok(format!(
-                "{}.{}",
-                quote(
-                    object
-                        .schema
-                        .as_deref()
-                        .ok_or("Reload the schema before changing this table")?
-                ),
-                quote(&object.name)
-            )),
-            _ => Err("Table actions are not supported by this database"),
-        })
-        .collect::<Result<Vec<_>, &str>>()
-        .map_err(str::to_owned)?;
+        .map(|object| super::explorer::quoted_table(engine, object))
+        .collect::<Result<Vec<_>, String>>()?;
     match (engine, action) {
         ("PostgreSQL", Action::Truncate) => Ok(format!("TRUNCATE TABLE {};", tables.join(", "))),
         (_, Action::Drop) if engine != "SQLite" => Ok(format!("DROP TABLE {};", tables.join(", "))),
