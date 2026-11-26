@@ -4110,18 +4110,22 @@ Right-click to inspect or remove individual changes",
                     Trigger(&'a Object, &'a Object),
                     Note(&'a Object),
                 }
-                fn row_key(row: &CatalogRow) -> Option<String> {
-                    Some(match row {
-                        CatalogRow::Heading(..) => return None,
-                        CatalogRow::Object(o) => o.name.clone(),
-                        CatalogRow::Column(o, c) => explorer::column_key(&o.name, &c.name),
-                        CatalogRow::Group(o, label, _) => explorer::group_key(&o.name, label),
-                        CatalogRow::Index(o, _, i) => explorer::item_key(&explorer::group_key(&o.name, "Indexes"), &i.name),
-                        CatalogRow::ForeignKey(o, f) => explorer::item_key(&explorer::group_key(&o.name, "Foreign keys"), &f.name),
-                        CatalogRow::Trigger(o, t) => explorer::item_key(&explorer::group_key(&o.name, "Triggers"), &t.name),
-                        CatalogRow::Note(o) => explorer::item_key(&o.name, "#note"),
-                    })
+                /// Navigation facts come from the row itself; keys are never decoded.
+                struct NavRow { key: String, table: String, parent: Option<String>, object: bool, group: bool }
+                fn nav_row(row: &CatalogRow) -> Option<NavRow> {
+                    let nav = |key: String, o: &Object, parent: Option<String>, object, group| Some(NavRow { key, table: o.name.clone(), parent, object, group });
+                    match row {
+                        CatalogRow::Heading(..) => None,
+                        CatalogRow::Object(o) => nav(o.name.clone(), o, None, true, false),
+                        CatalogRow::Column(o, c) => nav(explorer::column_key(&o.name, &c.name), o, Some(o.name.clone()), false, false),
+                        CatalogRow::Group(o, label, _) => nav(explorer::group_key(&o.name, label), o, Some(o.name.clone()), false, true),
+                        CatalogRow::Note(o) => nav(explorer::item_key(&o.name, "#note"), o, Some(o.name.clone()), false, false),
+                        CatalogRow::Index(o, _, i) => { let g = explorer::group_key(&o.name, "Indexes"); nav(explorer::item_key(&g, &i.name), o, Some(g), false, false) }
+                        CatalogRow::ForeignKey(o, f) => { let g = explorer::group_key(&o.name, "Foreign keys"); nav(explorer::item_key(&g, &f.name), o, Some(g), false, false) }
+                        CatalogRow::Trigger(o, t) => { let g = explorer::group_key(&o.name, "Triggers"); nav(explorer::item_key(&g, &t.name), o, Some(g), false, false) }
+                    }
                 }
+                fn row_key(row: &CatalogRow) -> Option<String> { nav_row(row).map(|n| n.key) }
                 let mut rows = Vec::with_capacity(self.objects.len() + 2);
                 for (kind, title) in [("table", "Tables"), ("view", "Views")] {
                     rows.push(CatalogRow::Heading(title, self.objects.iter().filter(|o| o.kind == kind).count()));
@@ -4166,29 +4170,26 @@ Right-click to inspect or remove individual changes",
                          i.consume_key(none, egui::Key::Enter))
                     });
                     if up || down || right || left || enter {
+                        // Built only when a key was consumed: no per-frame allocation.
+                        let (positions, navs): (Vec<usize>, Vec<NavRow>) = rows.iter().enumerate().filter_map(|(at, row)| nav_row(row).map(|n| (at, n))).unzip();
+                        let keys: Vec<String> = navs.iter().map(|n| n.key.clone()).collect();
                         let cursor = self.sidebar_cursor.clone();
                         if up || down {
-                            // Built only when a key was consumed: no per-frame allocation.
-                            let (positions, keys): (Vec<usize>, Vec<String>) = rows.iter().enumerate().filter_map(|(at, row)| row_key(row).map(|key| (at, key))).unzip();
                             if let Some(at) = explorer::step(&keys, cursor.as_deref(), if down { 1 } else { -1 }) {
-                                let key = keys[at].clone();
-                                if !key.contains('\0') {
-                                    self.sidebar_selection.click(&key, false, false, Vec::new);
-                                }
-                                self.sidebar_cursor = Some(key);
+                                if navs[at].object { self.sidebar_selection.click(&navs[at].table, false, false, Vec::new); }
+                                self.sidebar_cursor = Some(keys[at].clone());
                                 moved_to = Some(positions[at]);
                             }
-                        } else if let Some(key) = cursor.as_deref() {
-                            let is_group = key.contains("\0#") && key.matches('\0').count() == 1;
-                            let is_table = !key.contains('\0') && self.objects.iter().any(|o| o.name == key && explorer::expandable(o));
-                            if right && (is_group || is_table) {
-                                self.sidebar_expanded.insert(key.to_owned());
+                        } else if let Some(nav) = cursor.as_deref().and_then(|c| navs.iter().find(|n| n.key == c)) {
+                            let expandable = nav.group || (nav.object && self.objects.iter().any(|o| o.name == nav.table && explorer::expandable(o)));
+                            if right && expandable {
+                                self.sidebar_expanded.insert(nav.key.clone());
                             } else if left {
-                                if !self.sidebar_expanded.remove(key) {
-                                    self.sidebar_cursor = explorer::parent(key).map(str::to_owned);
+                                if !self.sidebar_expanded.remove(&nav.key) {
+                                    self.sidebar_cursor = nav.parent.clone().or(self.sidebar_cursor.take());
                                 }
                             } else if enter {
-                                open = Some(key.split('\0').next().unwrap_or(key).to_owned());
+                                open = Some(nav.table.clone());
                             }
                         }
                     }
@@ -12901,6 +12902,50 @@ mod workspace_layout_tests {
         assert!(shown.iter().any(|t| t.starts_with("Indexes (1)")), "{shown:?}");
         assert!(shown.iter().any(|t| t == "by_age"), "{shown:?}");
         assert_eq!(shown.iter().filter(|t| t.starts_with("Open table to load")).count(), 1, "{shown:?}");
+    }
+
+    fn explorer_open_users(ctx: &egui::Context, name: &str) -> Rustable {
+        let mut app = explorer_app(ctx);
+        app.objects[0].name = name.into();
+        app.browse.table = name.into();
+        app.indexes = vec![db::Index { name: "by_age".into(), unique: false, origin: "c".into(), partial: false, columns: vec!["age".into()], ddl: String::new() }];
+        app.sidebar_keys = true;
+        explorer_frame(ctx, &mut app, vec![]);
+        app
+    }
+    fn press(ctx: &egui::Context, app: &mut Rustable, key: egui::Key) {
+        explorer_frame(ctx, app, explorer_key(key));
+        explorer_frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn explorer_navigation_never_decodes_keys_into_table_names() {
+        for name in ["users", "my users"] {
+            let ctx = egui::Context::default();
+            let mut app = explorer_open_users(&ctx, name);
+            press(&ctx, &mut app, egui::Key::ArrowDown); // table
+            assert_eq!(app.sidebar_selection.names.iter().collect::<Vec<_>>(), vec![name]);
+            press(&ctx, &mut app, egui::Key::ArrowRight); // expand table
+            press(&ctx, &mut app, egui::Key::ArrowDown); // id column
+            press(&ctx, &mut app, egui::Key::ArrowLeft); // column -> its table
+            assert_eq!(app.sidebar_cursor.as_deref(), Some(name));
+            press(&ctx, &mut app, egui::Key::ArrowDown);
+            press(&ctx, &mut app, egui::Key::ArrowDown);
+            press(&ctx, &mut app, egui::Key::ArrowDown); // Indexes group
+            // Landing on a group must not add anything to the table selection.
+            assert_eq!(app.sidebar_selection.names.iter().collect::<Vec<_>>(), vec![name]);
+            press(&ctx, &mut app, egui::Key::ArrowRight);
+            let group = explorer::group_key(name, "Indexes");
+            assert!(app.sidebar_expanded.contains(&group), "Right must expand the group");
+            press(&ctx, &mut app, egui::Key::ArrowDown); // by_age
+            press(&ctx, &mut app, egui::Key::ArrowLeft); // item -> group
+            assert_eq!(app.sidebar_cursor.as_deref(), Some(group.as_str()));
+            press(&ctx, &mut app, egui::Key::ArrowDown);
+            press(&ctx, &mut app, egui::Key::Enter);
+            // Enter on an item opens its owning table, never a decoded key.
+            assert_eq!(app.browse.table, name);
+            assert!(app.sidebar_selection.names.iter().all(|n| n == name));
+        }
     }
 
     #[test]
