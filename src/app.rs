@@ -6560,6 +6560,7 @@ Right-click to inspect or remove individual changes",
             }
         });
         });
+        self.staged_structure_panel(ui);
         if self.indexes.is_empty() {
             ui.label(if self.engine == "SQLite" { "This table has no separate indexes. SQLite rowid primary keys do not create a separate index." } else { "This table has no indexes." });
             return;
@@ -6633,6 +6634,66 @@ Right-click to inspect or remove individual changes",
                         });
                 });
         });
+    }
+
+    /// Lists the current table's staged structure changes. Nothing runs until the
+    /// user reviews and applies; each change can be removed on its own.
+    fn staged_structure_panel(&mut self, ui: &mut egui::Ui) {
+        let staged: Vec<(usize, String)> = self.changes.iter().enumerate()
+            .filter(|(_, change)| change.table() == self.browse.table)
+            .filter_map(|(index, change)| describe_change(change).map(|text| (index, text)))
+            .collect();
+        if staged.is_empty() { return; }
+        let idle = self.pending.is_none();
+        let (mut remove, mut discard, mut apply) = (None, false, false);
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(8)
+            .inner_margin(10)
+            .outer_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let count = staged.len();
+                    ui.strong(format!("{count} staged structure change{}", if count == 1 { "" } else { "s" }));
+                    ui.weak("· nothing runs until you review and apply");
+                });
+                ui.add_space(4.0);
+                for (index, text) in &staged {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("•").color(Color32::from_rgb(210, 150, 50)));
+                        ui.add(egui::Label::new(text.as_str()).truncate()).on_hover_text(text);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(idle, egui::Button::new("Remove")).on_hover_text("Unstage this change").clicked() {
+                                remove = Some(*index);
+                            }
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let height = crate::controls::BUTTON_HEIGHT;
+                    apply = ui.add_enabled(idle && !self.safe, crate::controls::primary_button(ui, "Review & apply…").min_size(egui::vec2(130.0, height)))
+                        .on_hover_text(format!("Show the SQL, then apply ({})", crate::icons::shortcut(ui.ctx(), false, "S")))
+                        .on_disabled_hover_text("Turn off Safe mode to apply structure changes.")
+                        .clicked();
+                    discard = ui.add_enabled(idle, egui::Button::new("Discard all").min_size(egui::vec2(96.0, height)))
+                        .on_hover_text("Unstage every structure change for this table").clicked();
+                });
+            });
+        if let Some(index) = remove {
+            self.changes.remove(index);
+        } else if discard {
+            let table = self.browse.table.clone();
+            self.changes.retain(|change| change.table() != table || describe_change(change).is_none());
+        }
+        if remove.is_some() || discard {
+            self.record_changes();
+            self.review = None;
+        }
+        if apply { self.save_changes(false); }
     }
 
     /// Opens the JSON editor for a grid cell, read-only when it cannot be edited.
@@ -6836,6 +6897,7 @@ Right-click to inspect or remove individual changes",
                     });
                 });
             });
+        self.staged_structure_panel(ui);
         let mut set_nullability = None;
         let mut start_rename = None;
         let mut finish_rename = false;
@@ -9037,6 +9099,42 @@ fn paint_arrow(ui: &egui::Ui, rect: egui::Rect, descending: bool, color: Color32
         ],
         stroke,
     ));
+}
+
+/// One-line description of a staged structure change; None for row edits.
+fn describe_change(change: &Change) -> Option<String> {
+    let literal = |value: &Value| match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Text(text) => format!("'{text}'"),
+        value => db::display(value),
+    };
+    Some(match change {
+        Change::CreateIndex { name, columns, unique, .. } => format!(
+            "Add {}index {name} on {}",
+            if *unique { "unique " } else { "" },
+            columns.iter().map(|(column, desc)| if *desc { format!("{column} DESC") } else { column.clone() }).collect::<Vec<_>>().join(", ")
+        ),
+        Change::DropIndex { name, .. } => format!("Remove index {name}"),
+        Change::RenameColumn { from, to, .. } => format!("Rename column {from} → {to}"),
+        Change::AddColumn { definition, .. } => format!(
+            "Add column {} {}{}{}",
+            definition.name, definition.data_type,
+            if definition.not_null { " NOT NULL" } else { "" },
+            definition.default.as_ref().map(|value| format!(" default {}", literal(value))).unwrap_or_default()
+        ),
+        Change::AlterColumn { column, data_type, not_null, default, .. } => {
+            let mut parts = Vec::new();
+            if let Some(data_type) = data_type { parts.push(format!("type {data_type}")); }
+            if let Some(not_null) = not_null { parts.push(if *not_null { "NOT NULL".into() } else { "nullable".into() }); }
+            match default {
+                Some(None) => parts.push("no default".into()),
+                Some(Some(value)) => parts.push(format!("default {}", literal(value))),
+                None => {}
+            }
+            format!("Change column {column}: {}", parts.join(", "))
+        }
+        Change::InsertRow { .. } | Change::DeleteRow { .. } | Change::Cell { .. } => return None,
+    })
 }
 
 const SCHEMA_DIALOG_WIDTH: f32 = 560.0;
@@ -12286,6 +12384,54 @@ mod review_recovery_tests {
             _ => None,
         }
     }
+    #[test]
+    fn staged_structure_changes_read_as_plain_sentences() {
+        let t = || "users".to_string();
+        assert_eq!(describe_change(&Change::CreateIndex { table: t(), name: "by_name".into(),
+            columns: vec![("name".into(), false), ("id".into(), true)], unique: true }).unwrap(),
+            "Add unique index by_name on name, id DESC");
+        assert_eq!(describe_change(&Change::DropIndex { table: t(), name: "id_index".into() }).unwrap(), "Remove index id_index");
+        assert_eq!(describe_change(&Change::RenameColumn { table: t(), from: "name".into(), to: "full_name".into() }).unwrap(),
+            "Rename column name → full_name");
+        assert_eq!(describe_change(&Change::AlterColumn { table: t(), column: "name".into(), data_type: Some("VARCHAR(80)".into()),
+            not_null: Some(true), default: Some(Some(Value::Text("x".into()))) }).unwrap(),
+            "Change column name: type VARCHAR(80), NOT NULL, default 'x'");
+        assert_eq!(describe_change(&Change::AlterColumn { table: t(), column: "age".into(), data_type: None,
+            not_null: Some(false), default: Some(None) }).unwrap(), "Change column age: nullable, no default");
+        assert_eq!(describe_change(&Change::AddColumn { table: t(), definition: crate::db::ColumnDefinition { name: "bio".into(),
+            data_type: "TEXT".into(), not_null: false, default: None } }).unwrap(), "Add column bio TEXT");
+        assert!(describe_change(&Change::DeleteRow { table: t(), original: vec![] }).is_none(), "row edits are not structure changes");
+    }
+
+    #[test]
+    fn staged_structure_panel_removes_only_the_clicked_change() {
+        let ctx = egui::Context::default();
+        let mut app = Rustable::with_preferences(&ctx, Preferences::default());
+        app.connections = false;
+        app.pending = None;
+        app.browse.table = "users".into();
+        app.changes = vec![
+            Change::DropIndex { table: "users".into(), name: "id_index".into() },
+            Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() },
+        ];
+        let mut render = |events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            events, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.staged_structure_panel(ui)); });
+        render(vec![]);
+        let output = render(vec![]);
+        assert!(output.shapes.iter().any(|s| text_rect(&s.shape, "2 staged structure changes").is_some()), "panel header");
+        // The first Remove button belongs to the first row (Remove index id_index).
+        let mut removes: Vec<egui::Rect> = output.shapes.iter().filter_map(|s| text_rect(&s.shape, "Remove")).collect();
+        removes.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let pos = removes.first().expect("Remove control").center();
+        for pressed in [true, false] {
+            render(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(app.changes, vec![Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() }]);
+    }
+
     #[test]
     fn schema_dialog_is_centered_and_wide_enough() {
         let ctx = egui::Context::default();
