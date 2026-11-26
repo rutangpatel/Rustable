@@ -76,7 +76,9 @@ impl Rustable {
     }
 
     pub(super) fn change_table_view(&mut self, view: View) {
-        if view == self.view || self.defer_navigation(NavigationAction::View(view)) { return; }
+        // The Changes tab is where staged edits are reviewed: entering or leaving it discards nothing.
+        let review_tab = view == View::Changes || self.view == View::Changes;
+        if view == self.view || (!review_tab && self.defer_navigation(NavigationAction::View(view))) { return; }
         self.view = view;
     }
 

@@ -365,6 +365,7 @@ enum View {
     Structure,
     Indexes,
     Triggers,
+    Changes,
     Query,
 }
 enum Pending {
@@ -380,6 +381,8 @@ enum Pending {
     ImportMetadata,
     Import,
     Plan(bool),
+    /// Shows the SQL for these changes without opening the review.
+    PlanPreview(Vec<Change>),
     Apply,
 }
 enum FileAction {
@@ -614,6 +617,8 @@ pub struct Rustable {
     change_history: change_history::ChangeHistory,
     review: Option<ChangePlan>,
     review_sql: Vec<String>,
+    changes_preview: Option<(Vec<Change>, Vec<String>)>,
+    changes_preview_error: Option<String>,
     rename: Option<(String, String)>,
     rename_inline: bool,
     rename_focus: bool,
@@ -1319,6 +1324,8 @@ impl Rustable {
             change_history: change_history::ChangeHistory::default(),
             review: None,
             review_sql: Vec::new(),
+            changes_preview: None,
+            changes_preview_error: None,
             rename: None,
             rename_inline: false,
             rename_focus: false,
@@ -1337,6 +1344,21 @@ impl Rustable {
             app.dispatch(initial, pending);
         }
         app
+    }
+
+    fn receive_plan(&mut self, plan: ChangePlan, pending: Option<Pending>) {
+        let dialect = crate::sql::Dialect::for_engine(&self.engine);
+        let sql: Vec<String> = plan.statements.iter()
+            .map(|s| crate::review_sql::readable_dialect(&s.sql, &s.parameters, dialect))
+            .collect();
+        if let Some(Pending::PlanPreview(changes)) = pending {
+            self.changes_preview = Some((changes, sql));
+            return;
+        }
+        self.review_sql = sql;
+        self.review = Some(plan);
+        self.status = "Changes prepared".into();
+        self.submit_changes(matches!(pending, Some(Pending::Plan(false))));
     }
 
     fn dispatch(&mut self, command: Command, pending: Pending) {
@@ -1493,6 +1515,7 @@ impl Rustable {
             }
             match result {
                 Ok(Payload::Databases(names)) => { self.navigator.databases = names; self.navigator.loaded = true; }
+                Err(e) if matches!(pending, Some(Pending::PlanPreview(_))) => self.changes_preview_error = Some(e),
                 Err(e) => {
                     if matches!(pending, Some(Pending::Connect(_) | Pending::ConnectProfile { .. })) { self.protection.connection_failed(); }
                     if matches!(pending, Some(Pending::Table)) {
@@ -1506,22 +1529,7 @@ impl Rustable {
                     self.status = "Operation failed".into();
                     self.error = Some(e);
                 }
-                Ok(Payload::Planned(plan)) => {
-                    self.review_sql = plan
-                        .statements
-                        .iter()
-                        .map(|s| {
-                            crate::review_sql::readable_dialect(
-                                &s.sql,
-                                &s.parameters,
-                                crate::sql::Dialect::for_engine(&self.engine),
-                            )
-                        })
-                        .collect();
-                    self.review = Some(plan);
-                    self.status = "Changes prepared".into();
-                    self.submit_changes(matches!(pending, Some(Pending::Plan(false))));
-                }
+                Ok(Payload::Planned(plan)) => self.receive_plan(plan, pending),
                 Ok(Payload::Applied { objects, refreshed }) => {
                     self.saved_selection = self
                         .selected
@@ -3698,6 +3706,7 @@ Right-click to inspect or remove individual changes",
                     } else { ui.label("Select an index to inspect its definition."); }
                     return;
                 }
+                if self.view == View::Changes { ui.strong("Changes"); ui.label("Pending changes run only after you review and apply them."); return; }
                 if self.view == View::Triggers { ui.strong("Triggers"); ui.label("Trigger definitions are shown in the workspace."); return; }
                 if self.view == View::Structure {
                     self.column_inspector(ui);
@@ -4121,6 +4130,10 @@ Right-click to inspect or remove individual changes",
                     });
             }
             ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
+            if self.view == View::Changes {
+                self.changes_view(ui);
+                return;
+            }
             if matches!(self.view, View::Indexes | View::Triggers) && self.table_loaded && !self.details_loaded {
                 if self.pending.is_none() && !self.details_requested {
                     self.details_requested = true;
@@ -6662,7 +6675,8 @@ Right-click to inspect or remove individual changes",
         // Structure changes are reviewed and applied on their own: MySQL commits DDL
         // immediately, so a batch must not carry other tables' or row edits.
         let separate = self.changes.iter().all(|change| change.table() == self.browse.table && describe_change(change).is_some());
-        let (mut remove, mut discard, mut apply) = (None, false, false);
+        let (mut remove, mut discard, mut apply, mut preview) = (None, false, false, false);
+        let current = self.table_structure_changes();
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -6692,7 +6706,8 @@ Right-click to inspect or remove individual changes",
                 }
                 ui.add_space(4.0);
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // A fixed height: a right-to-left layout in a top-down Ui otherwise takes all remaining height.
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), crate::controls::BUTTON_HEIGHT), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let height = crate::controls::BUTTON_HEIGHT;
                     apply = ui.add_enabled(idle && !self.safe && separate, crate::controls::primary_button(ui, "Review & apply…").min_size(egui::vec2(130.0, height)))
                         .on_hover_text("Show the exact SQL first; nothing runs until you confirm it")
@@ -6701,7 +6716,27 @@ Right-click to inspect or remove individual changes",
                         .clicked();
                     discard = ui.add_enabled(idle, egui::Button::new("Discard all").min_size(egui::vec2(96.0, height)))
                         .on_hover_text("Unstage every structure change for this table").clicked();
+                    preview = ui.add_enabled(idle, egui::Button::new("Preview SQL").min_size(egui::vec2(104.0, height)))
+                        .on_hover_text("Show the SQL for these changes without applying anything").clicked();
                 });
+                if let Some(error) = &self.changes_preview_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some((_, sql)) = self.changes_preview.as_ref().filter(|(changes, _)| *changes == current) {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.strong("SQL preview");
+                        if clipboard_button(ui).clicked() { ui.ctx().copy_text(sql.join("
+
+")); }
+                    });
+                    egui::ScrollArea::both().id_salt("changes-sql-preview").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(sql.join("
+
+")).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+                    });
+                }
             });
         if let Some(indexes) = &remove {
             // Highest first so earlier positions stay valid.
@@ -6716,6 +6751,32 @@ Right-click to inspect or remove individual changes",
         }
         // Preview, never save: the SQL review must open even in Silent protection mode.
         if apply { self.preview_changes(); }
+        if preview {
+            self.changes_preview_error = None;
+            self.dispatch(Command::Plan(current.clone()), Pending::PlanPreview(current));
+        }
+    }
+
+    /// The current table's staged structure changes, in staging order.
+    fn table_structure_changes(&self) -> Vec<Change> {
+        self.changes.iter().filter(|c| c.table() == self.browse.table && describe_change(c).is_some()).cloned().collect()
+    }
+
+    fn changes_view(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().id_salt("changes-view").auto_shrink([false, false]).show(ui, |ui| {
+            self.staged_structure_panel(ui);
+            let rows = self.changes.iter().filter(|c| c.table() == self.browse.table && describe_change(c).is_none()).count();
+            if rows > 0 {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.weak(format!("{rows} row edits staged · review them from the Data view"));
+                });
+            } else if self.table_structure_changes().is_empty() {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| { ui.add_space(10.0); ui.weak("No staged changes for this table."); });
+            }
+        });
     }
 
     /// Opens the JSON editor for a grid cell, read-only when it cannot be edited.
@@ -8157,6 +8218,7 @@ fn table_view_switch(ui: &mut egui::Ui, current: &mut View) {
         (View::Structure, "Structure", 76.0),
         (View::Indexes, "Index", 54.0),
         (View::Triggers, "Triggers", 66.0),
+        (View::Changes, "Changes", 72.0),
     ];
     crate::controls::segments(ui, "table-view", current, &segments);
 }
@@ -9177,7 +9239,7 @@ fn schema_dialog(ctx: &egui::Context, title: &str, id: &str) -> egui::Window<'st
 fn schema_dialog_footer(ui: &mut egui::Ui, label: &str, enabled: bool) -> (bool, bool) {
     ui.add_space(10.0);
     ui.separator();
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), crate::controls::BUTTON_HEIGHT), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let height = crate::controls::BUTTON_HEIGHT;
         let stage = ui.add_enabled(enabled, crate::controls::primary_button(ui, label).min_size(egui::vec2(120.0, height))).clicked();
         let cancel = ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, height))).clicked();
@@ -9429,7 +9491,7 @@ mod interaction_tests {
 
     #[test]
     fn segmented_control_hides_separators_beside_the_selected_view() {
-        for mut current in [View::Data, View::Structure, View::Indexes, View::Triggers] {
+        for mut current in [View::Data, View::Structure, View::Indexes, View::Triggers, View::Changes] {
             let ctx = egui::Context::default();
             let output = ctx.run(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| table_view_switch(ui, &mut current));
@@ -9438,10 +9500,10 @@ mod interaction_tests {
                 egui::Shape::LineSegment { points, .. } if points[0].x == points[1].x && (points[1].y - points[0].y - 16.0).abs() < 0.1)).count();
             assert_eq!(
                 lines,
-                if matches!(current, View::Data | View::Triggers) {
-                    2
+                if matches!(current, View::Data | View::Changes) {
+                    3
                 } else {
-                    1
+                    2
                 }
             );
         }
@@ -12484,6 +12546,67 @@ mod review_recovery_tests {
             panel_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
+    }
+
+    fn staged_pair() -> Vec<Change> {
+        vec![
+            Change::DropIndex { table: "users".into(), name: "id_index".into() },
+            Change::RenameColumn { table: "users".into(), from: "name".into(), to: "full_name".into() },
+        ]
+    }
+
+    #[test]
+    fn staged_structure_footer_sits_right_below_the_list() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, staged_pair());
+        panel_frame(&ctx, &mut app, vec![]);
+        let output = panel_frame(&ctx, &mut app, vec![]);
+        let top = |label: &str| output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).top();
+        let gap = top("Review & apply…") - top("2 staged structure changes");
+        assert!(gap < 200.0, "footer is {gap}px below the header");
+    }
+
+    fn plan_with(sql: &str) -> crate::db::ChangePlan {
+        crate::db::ChangePlan { statements: vec![crate::db::PlannedStatement { sql: sql.into(), parameters: vec![], expected_rows: None }], ..Default::default() }
+    }
+
+    #[test]
+    fn previewing_sql_never_opens_the_review() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, staged_pair());
+        click_text(&ctx, &mut app, "Preview SQL");
+        let Some(Pending::PlanPreview(previewed)) = app.pending.take() else { panic!("preview not requested") };
+        assert_eq!(previewed, staged_pair());
+        app.receive_plan(plan_with("ALTER TABLE users DROP INDEX id_index"), Some(Pending::PlanPreview(previewed)));
+        assert!(app.review.is_none() && app.pending.is_none());
+        let (changes, sql) = app.changes_preview.clone().expect("preview stored");
+        assert_eq!(changes, staged_pair());
+        assert_eq!(sql, vec!["ALTER TABLE users DROP INDEX id_index".to_string()]);
+    }
+
+    #[test]
+    fn stale_sql_preview_is_hidden_when_the_staged_list_changes() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, staged_pair());
+        app.receive_plan(plan_with("SELECT 'preview-marker'"), Some(Pending::PlanPreview(staged_pair())));
+        panel_frame(&ctx, &mut app, vec![]);
+        let shown = |app: &mut Rustable| panel_frame(&ctx, app, vec![]).shapes.iter()
+            .any(|s| text_rect(&s.shape, "SELECT 'preview-marker'").is_some());
+        assert!(shown(&mut app), "current preview is shown");
+        app.changes.pop();
+        assert!(!shown(&mut app), "stale preview must be hidden");
+    }
+
+    #[test]
+    fn changes_view_opens_without_fetching_and_reports_row_edits() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, vec![Change::DeleteRow { table: "users".into(), original: vec![] }]);
+        app.change_table_view(View::Changes);
+        assert!(app.view == View::Changes && app.navigation_confirmation.is_none(), "no discard prompt");
+        let output = ctx.run(Default::default(), |ctx| { app.workspace(ctx); });
+        assert!(app.pending.is_none(), "opening Changes must not issue a command");
+        let has = |label: &str| output.shapes.iter().any(|s| text_rect(&s.shape, label).is_some());
+        assert!(has("1 row edits staged · review them from the Data view"));
     }
 
     #[test]
