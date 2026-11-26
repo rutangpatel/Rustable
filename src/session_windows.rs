@@ -84,7 +84,8 @@ pub(crate) fn discard_confirmation(ctx: &egui::Context, message: &str, work_bloc
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let size = egui::vec2(118.0, crate::controls::BUTTON_HEIGHT);
-            if ui.add_sized(size, egui::Button::new("Cancel").corner_radius(14)).clicked() { answer = Some(false); }
+            // The safe choice is the highlighted one; Discard stays plain.
+            if ui.add_sized(size, crate::controls::primary_button(ui, "Cancel").corner_radius(14)).clicked() { answer = Some(false); }
             if ui.add_enabled(!work_blocked, egui::Button::new("Discard").min_size(size).corner_radius(14)).clicked() { answer = Some(true); }
         });
     });
@@ -853,6 +854,36 @@ mod launcher_tests {
             }
             assert_eq!(answer, expected);
         }
+    }
+
+    /// True when a rect filled with `fill` sits behind the text `label`.
+    pub(crate) fn filled_behind(shapes: &[egui::epaint::ClippedShape], label: &str, fill: egui::Color32) -> bool {
+        fn flat<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            if let egui::Shape::Vec(shapes) = shape { for shape in shapes { flat(shape, out); } } else { out.push(shape); }
+        }
+        let mut all = Vec::new();
+        for clipped in shapes { flat(&clipped.shape, &mut all); }
+        let Some(center) = all.iter().find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+            _ => None,
+        }) else { panic!("{label} not rendered") };
+        all.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.contains(center)))
+    }
+
+    #[test]
+    fn discard_confirmation_highlights_the_safe_choice() {
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        // Advance time so the modal's fade-in finishes and colors are opaque.
+        for frame in 0..3 {
+            shapes = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+                time: Some(frame as f64), ..Default::default()
+            }, |ctx| { close_confirmation(ctx, CloseAction::Quit, false); }).shapes;
+        }
+        let accent = ctx.style().visuals.selection.bg_fill;
+        assert!(filled_behind(&shapes, "Cancel", accent), "Cancel should be the primary (accent) button");
+        assert!(!filled_behind(&shapes, "Discard", accent), "Discard should stay a plain button");
     }
 
     #[test]

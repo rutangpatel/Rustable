@@ -1407,7 +1407,7 @@ impl Rustable {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let size = egui::vec2(118.0, crate::controls::BUTTON_HEIGHT);
-                        if ui.add_sized(size, egui::Button::new("Cancel").corner_radius(14)).clicked() {
+                        if ui.add_sized(size, crate::controls::primary_button(ui, "Cancel").corner_radius(14)).clicked() {
                             answer = Some(false);
                         }
                         if ui.add_sized(size, egui::Button::new("Delete").corner_radius(14)).clicked() {
