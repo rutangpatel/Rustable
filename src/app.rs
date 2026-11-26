@@ -1616,7 +1616,8 @@ impl Rustable {
                     self.columns.clear();
                     self.indexes.clear();
                     self.triggers.clear();
-                    self.selected_index = None; self.selected_indexes.clear();
+                    self.selected_index = None;
+self.selected_indexes.clear();
                     self.browse = Browse::default();
                     self.table_tabs.clear();
                     self.active_table_tab = None;
@@ -1664,6 +1665,8 @@ impl Rustable {
                     self.details_loaded = details_loaded;
                     self.details_requested = false;
                     self.indexes = indexes;
+                    self.selected_index = None;
+                    self.selected_indexes.clear();
                     self.triggers = triggers;
                     self.foreign_keys = foreign_keys;
                     if !streamed { self.row_selection.clear(); }
@@ -1812,6 +1815,8 @@ impl Rustable {
                 Ok(Payload::TableDetails { name, indexes, triggers }) => {
                     if name == self.browse.table {
                         self.indexes = indexes;
+                        self.selected_index = None;
+                        self.selected_indexes.clear();
                         self.triggers = triggers;
                         self.details_loaded = true;
                         self.status = "Table details loaded".into();
@@ -1963,7 +1968,8 @@ impl Rustable {
         self.foreign_keys.clear();
         self.selected = None;
         self.row_selection.clear();
-        self.selected_index = None; self.selected_indexes.clear();
+        self.selected_index = None;
+self.selected_indexes.clear();
         self.active_table_tab = None;
         self.filter_rules.clear();
         self.filter_rules_original.clear();
@@ -2048,7 +2054,8 @@ impl Rustable {
         self.indexes.clear();
         self.triggers.clear();
         self.foreign_keys.clear();
-        self.selected_index = None; self.selected_indexes.clear();
+        self.selected_index = None;
+self.selected_indexes.clear();
         self.selected_column = None;
         self.row_selection.clear();
         self.selected = None;
@@ -6664,9 +6671,10 @@ Right-click to inspect or remove individual changes",
                                     let modifiers = response.ctx.input(|input| input.modifiers);
                                     if modifiers.command {
                                         if !self.selected_indexes.remove(&i) { self.selected_indexes.insert(i); }
-                                        self.selected_index = Some(i);
+                                        // The anchor always names a selected row, so the toolbar and inspector follow the set.
+                                        self.selected_index = if self.selected_indexes.contains(&i) { Some(i) } else { self.selected_indexes.last().copied() };
                                     } else if modifiers.shift {
-                                        let anchor = self.selected_index.unwrap_or(i);
+                                        let anchor = *self.selected_index.get_or_insert(i);
                                         self.selected_indexes = (anchor.min(i)..=anchor.max(i)).collect();
                                     } else {
                                         self.selected_indexes = [i].into();
@@ -6731,21 +6739,17 @@ Right-click to inspect or remove individual changes",
     fn staged_structure_panel(&mut self, ui: &mut egui::Ui) {
         // Rows hold the change indexes they stand for: an index edit is staged as
         // DropIndex + CreateIndex and must be shown and unstaged as one change.
-        let mut staged: Vec<(Vec<usize>, String)> = Vec::new();
-        let mut skip = None;
-        for (index, change) in self.changes.iter().enumerate() {
-            if skip == Some(index) || change.table() != self.browse.table { continue; }
-            let Some(text) = describe_change(change) else { continue };
-            if let Change::DropIndex { name, table } = change
-                && let Some(created @ Change::CreateIndex { table: next, .. }) = self.changes.get(index + 1)
-                && next == table
-            {
-                staged.push((vec![index, index + 1], format!("Edit index {name}: {}", describe_change(created).unwrap_or_default())));
-                skip = Some(index + 1);
-            } else {
-                staged.push((vec![index], text));
-            }
-        }
+        let staged: Vec<(Vec<usize>, String)> = self.structure_change_groups().into_iter().filter_map(|group| {
+            let text = match group.as_slice() {
+                [drop, create] => {
+                    let Change::DropIndex { name, .. } = &self.changes[*drop] else { return None };
+                    format!("Edit index {name}: {}", describe_change(&self.changes[*create]).unwrap_or_default())
+                }
+                [one] => describe_change(&self.changes[*one])?,
+                _ => return None,
+            };
+            Some((group, text))
+        }).collect();
         if staged.is_empty() { return; }
         let idle = self.pending.is_none();
         // Structure changes are reviewed and applied on their own: MySQL commits DDL
@@ -12666,6 +12670,27 @@ mod review_recovery_tests {
             Change::DropIndex { table: "users".into(), name: "by_a".into() },
             Change::DropIndex { table: "users".into(), name: "by_b".into() },
         ]);
+    }
+
+    #[test]
+    fn edit_follows_the_one_remaining_selected_index() {
+        let ctx = egui::Context::default();
+        let mut app = index_app(vec![], &ctx);
+        let ctrl = egui::Modifiers::COMMAND;
+        index_click(&ctx, &mut app, "by_a", PRIMARY, PLAIN);
+        index_click(&ctx, &mut app, "by_b", PRIMARY, ctrl);
+        index_click(&ctx, &mut app, "by_b", PRIMARY, ctrl);
+        index_click(&ctx, &mut app, "Edit index…", PRIMARY, PLAIN);
+        assert_eq!(app.index_draft.as_ref().and_then(|d| d.replaces.clone()), Some("by_a".to_string()));
+    }
+
+    #[test]
+    fn shift_click_without_an_anchor_still_enables_drop() {
+        let ctx = egui::Context::default();
+        let mut app = index_app(vec![], &ctx);
+        index_click(&ctx, &mut app, "by_b", PRIMARY, egui::Modifiers::SHIFT);
+        index_click(&ctx, &mut app, "− Index", PRIMARY, PLAIN);
+        assert_eq!(app.changes, vec![Change::DropIndex { table: "users".into(), name: "by_b".into() }]);
     }
 
     #[test]
