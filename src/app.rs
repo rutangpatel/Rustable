@@ -527,8 +527,10 @@ impl NewTableColumn {
         let text = self.default.trim();
         if text.is_empty() { None }
         else if text.eq_ignore_ascii_case("null") { Some(Value::Null) }
-        else if let Ok(number) = text.parse::<i64>() { Some(Value::Integer(number)) }
-        else if let Ok(number) = text.parse::<f64>() && number.is_finite() { Some(Value::Real(number)) }
+        // 'quoted' is always text; bare numbers only when they print back unchanged (so 007 and 1e5 stay text).
+        else if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') { Some(Value::Text(text[1..text.len() - 1].replace("''", "'"))) }
+        else if let Ok(number) = text.parse::<i64>() && number.to_string() == text { Some(Value::Integer(number)) }
+        else if let Ok(number) = text.parse::<f64>() && number.is_finite() && number.to_string() == text { Some(Value::Real(number)) }
         else { Some(Value::Text(self.default.clone())) }
     }
 }
@@ -6768,6 +6770,7 @@ Right-click to inspect or remove individual changes",
                     .map(|index| index.name.clone()).collect();
                 let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "index" } else { "indexes" }, crate::icons::shortcut(ui.ctx(), false, "S"));
                 if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !droppable.is_empty(),egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(hover).clicked() {
+                    let droppable = if self.table_change_blocks_edits() { Vec::new() } else { droppable };
                     for name in droppable { self.changes.push(Change::DropIndex {table:self.browse.table.clone(),name}); }
                     self.record_changes(); self.review=None;
                 }
@@ -6895,6 +6898,15 @@ Right-click to inspect or remove individual changes",
 
     /// Whether the Changes tab lists this change: structure changes of the open table, and
     /// table-level changes (create, rename) of any table, since a new table is never open.
+    /// A staged create or rename is applied on its own: other edits must wait for it.
+    fn table_change_blocks_edits(&mut self) -> bool {
+        let blocked = self.changes.iter().any(Change::is_table_change);
+        if blocked {
+            self.error = Some("A table is being created or renamed. Apply or discard that change before editing columns or indexes.".into());
+        }
+        blocked
+    }
+
     fn listed_structure_change(&self, change: &Change) -> bool {
         describe_change(change).is_some() && (change.table() == self.browse.table || change.is_table_change())
     }
@@ -6962,7 +6974,8 @@ Right-click to inspect or remove individual changes",
         let idle = self.pending.is_none();
         // Structure changes are reviewed and applied on their own: MySQL commits DDL
         // immediately, so a batch must not carry other tables' or row edits.
-        let separate = self.changes.iter().all(|change| self.listed_structure_change(change));
+        let separate = self.changes.iter().all(|change| self.listed_structure_change(change))
+            && (!self.changes.iter().any(Change::is_table_change) || self.changes.iter().all(Change::is_table_change));
         let (mut remove, mut discard, mut apply, mut preview) = (None, false, false, false);
         let current = self.table_structure_changes();
         egui::Frame::new()
@@ -7279,6 +7292,7 @@ Right-click to inspect or remove individual changes",
                                 .on_disabled_hover_text(if sqlite { "Dropping columns is not supported for SQLite yet" } else if has_pk { "Primary key columns cannot be dropped here. Use SQL." } else { "Select columns to remove" })
                                 .clicked()
                             {
+                                let droppable = if self.table_change_blocks_edits() { Vec::new() } else { droppable };
                                 for name in droppable {
                                     // The drop replaces any staged edit of that column.
                                     self.changes.retain(|change| !matches!(change, Change::RenameColumn { table, from, .. } if table == &self.browse.table && from == &name)
@@ -7622,6 +7636,11 @@ Right-click to inspect or remove individual changes",
             return false;
         }
         let (from, to) = (from.clone(), to.clone());
+        if self.table_change_blocks_edits() {
+            self.rename = None;
+            self.rename_inline = false;
+            return false;
+        }
         if self.column_drop_staged(&from) {
             self.error = Some("Revert the drop to edit this column.".into());
             self.rename = None;
@@ -7806,7 +7825,7 @@ Right-click to inspect or remove individual changes",
                                 column.not_null = required;
                             }
                             ui.add(egui::TextEdit::singleline(&mut column.default).desired_width(90.0))
-                                .on_hover_text("Blank: no default. NULL, numbers and text are used literally.");
+                                .on_hover_text("Blank: no default. NULL and plain numbers are used as such; anything else is text. Quote text that looks like either: '12', 'NULL'.");
                             ui.add(egui::Checkbox::without_text(&mut column.pk)).on_hover_text("Part of the primary key");
                             if ui.add_enabled(!single, crate::icons::widget("x")).on_hover_text("Remove column").on_disabled_hover_text("A table needs at least one column").clicked() {
                                 remove = Some(i);
@@ -7958,7 +7977,9 @@ Right-click to inspect or remove individual changes",
                     if cancel { close = true; }
                 });
             if close { open = false; }
-            if stage {
+            if stage && self.table_change_blocks_edits() {
+                self.index_draft = Some(draft);
+            } else if stage {
                 if let Some(old) = &draft.replaces {
                     // One ALTER TABLE drops and re-creates it, so the edit is atomic.
                     self.changes.retain(|c| !matches!(c, Change::DropIndex { table, name } if table == &draft.table && name == old));
@@ -7999,7 +8020,9 @@ Right-click to inspect or remove individual changes",
                 if cancel { close = true; }
             });
             if close { open = false; }
-            if stage && self.column_drop_staged(&draft.column) {
+            if stage && self.table_change_blocks_edits() {
+                self.alter_column = Some(draft);
+            } else if stage && self.column_drop_staged(&draft.column) {
                 draft.error = Some("Revert the drop to edit this column".into());
                 self.alter_column = Some(draft);
             } else if stage {
@@ -8084,7 +8107,9 @@ Right-click to inspect or remove individual changes",
                     if cancel { close = true; }
                 });
             if close { open = false; }
-            if stage {
+            if stage && self.table_change_blocks_edits() {
+                self.add_column = Some(draft);
+            } else if stage {
                 match draft.definition() {
                     Ok(definition) => {
                         self.changes.push(Change::AddColumn {
@@ -8125,7 +8150,9 @@ Right-click to inspect or remove individual changes",
                     if cancel { close = true; }
                 });
             if close { open = false; }
-            if stage && self.column_drop_staged(&from) {
+            if stage && self.table_change_blocks_edits() {
+                // The error is shown; the dialog closes like any refused stage.
+            } else if stage && self.column_drop_staged(&from) {
                 self.error = Some("Revert the drop to edit this column".into());
             } else if stage {
                 self.changes.retain(|c| !matches!(c, Change::RenameColumn { table, from: old, .. } if table == &self.browse.table && old == &from));
@@ -13120,6 +13147,38 @@ mod review_recovery_tests {
         app.safe = false;
         press_plus(&mut app);
         assert!(app.new_table.is_some());
+    }
+
+    #[test]
+    fn a_staged_table_change_blocks_apply_and_column_or_index_staging() {
+        let ctx = egui::Context::default();
+        let index = Change::CreateIndex { table: "users".into(), name: "by_id".into(), columns: vec![("id".into(), false)], unique: false };
+        let mut app = sqlite_app(&ctx, vec![create_orders(), index]);
+        click_text(&ctx, &mut app, "Review & apply…");
+        assert!(app.pending.is_none(), "table changes are applied on their own, so apply stays disabled");
+        // Staging more structure edits is refused while a table change is staged.
+        let mut app = sqlite_app(&ctx, vec![Change::RenameTable { table: "users".into(), to: "people".into() }]);
+        app.index_draft = Some(IndexDraft { table: "users".into(), name: "by_id".into(), available_columns: vec!["id".into()],
+            keys: vec![("id".into(), false)], unique: false, replaces: None });
+        click_dialog_text(&ctx, &mut app, "Stage index");
+        assert_eq!(app.changes.len(), 1, "no index was staged");
+        assert!(app.error.as_deref().is_some_and(|e| e.contains("creat") || e.contains("renam")));
+        assert!(app.index_draft.is_some(), "the draft stays open");
+    }
+
+    #[test]
+    fn new_table_defaults_keep_text_exact() {
+        let column = |default: &str| NewTableColumn { name: "c".into(), data_type: "TEXT".into(), not_null: false, default: default.into(), pk: false };
+        assert_eq!(column("007").default_value(), Some(Value::Text("007".into())));
+        assert_eq!(column("1e5").default_value(), Some(Value::Text("1e5".into())));
+        assert_eq!(column("'12'").default_value(), Some(Value::Text("12".into())));
+        assert_eq!(column("'NULL'").default_value(), Some(Value::Text("NULL".into())));
+        assert_eq!(column("'it''s'").default_value(), Some(Value::Text("it's".into())));
+        assert_eq!(column("12").default_value(), Some(Value::Integer(12)));
+        assert_eq!(column("1.5").default_value(), Some(Value::Real(1.5)));
+        assert_eq!(column("NULL").default_value(), Some(Value::Null));
+        assert_eq!(column("").default_value(), None);
+        assert!(new_table_preview("SQLite", "\"t\"", &[column("007")]).contains("DEFAULT '007'"));
     }
 
     fn panel_app(ctx: &egui::Context, changes: Vec<Change>) -> Rustable {

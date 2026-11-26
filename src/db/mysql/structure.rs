@@ -344,9 +344,10 @@ pub(super) fn is_structure_change(change: &Change) -> bool {
         | Change::AddColumn { .. } | Change::RenameColumn { .. } | Change::DropColumn { .. })
 }
 
-/// `CREATE TABLE` for a new InnoDB table; `qualified` is the quoted `schema`.`table`.
-fn create_table_sql(qualified: &str, columns: &[ColumnDefinition], primary_key: &[String], mode: Mode) -> Result<String, String> {
-    crate::db::validate_table_changes(&[Change::CreateTable { table: qualified.into(), columns: columns.to_vec(), primary_key: primary_key.to_vec() }])?;
+/// `CREATE TABLE` for a new InnoDB table named `table` in `schema`.
+fn create_table_sql(schema: &str, table: &str, columns: &[ColumnDefinition], primary_key: &[String], mode: Mode) -> Result<String, String> {
+    let qualified = format!("{}.{}", quote(schema), identifier(table, "Table")?);
+    crate::db::validate_table_changes(&[Change::CreateTable { table: table.into(), columns: columns.to_vec(), primary_key: primary_key.to_vec() }])?;
     let mut parts = Vec::new();
     for definition in columns {
         let mut sql = format!("{} {}", identifier(&definition.name, "Column")?, data_type(&definition.data_type, mode)?);
@@ -405,7 +406,7 @@ fn table_plan(driver: &mut MysqlDriver, changes: &[Change], schema: &str) -> Res
         let (sql, snapshot) = match change {
             Change::CreateTable { table, columns, primary_key } => {
                 if table_exists(driver, schema, table)? { return Err(format!("A table named {table} already exists.")); }
-                (create_table_sql(&qualified, columns, primary_key, driver.mode)?, String::new())
+                (create_table_sql(schema, table, columns, primary_key, driver.mode)?, String::new())
             }
             Change::RenameTable { table, to } => {
                 if table_exists(driver, schema, to)? { return Err(format!("A table named {to} already exists.")); }
@@ -544,20 +545,23 @@ mod tests {
     #[test]
     fn create_table_restates_columns_and_primary_key() {
         let columns = [def("id", "INT", true, None), def("na`me", "VARCHAR(80)", true, Some(Value::Text("x'y".into()))), def("n", "DECIMAL(10,2)", false, Some(Value::Integer(3)))];
-        let sql = create_table_sql("`app`.`t`", &columns, &["id".into()], Mode::default()).unwrap();
+        let sql = create_table_sql("app", "t", &columns, &["id".into()], Mode::default()).unwrap();
         assert_eq!(sql, "CREATE TABLE `app`.`t` (`id` INT NOT NULL, `na``me` VARCHAR(80) NOT NULL DEFAULT 'x\\'y', `n` DECIMAL(10,2) DEFAULT 3, PRIMARY KEY (`id`)) ENGINE=InnoDB");
-        let keyless = create_table_sql("`app`.`t`", &columns[..1], &[], Mode::default()).unwrap();
+        let keyless = create_table_sql("app", "t", &columns[..1], &[], Mode::default()).unwrap();
         assert_eq!(keyless, "CREATE TABLE `app`.`t` (`id` INT NOT NULL) ENGINE=InnoDB");
     }
 
     #[test]
     fn create_table_rejects_unsafe_input() {
-        let one = |name: &str, ty: &str| create_table_sql("`a`.`t`", &[def(name, ty, false, None)], &[], Mode::default());
+        let one = |name: &str, ty: &str| create_table_sql("a", "t", &[def(name, ty, false, None)], &[], Mode::default());
         assert!(one("x", "INT; DROP TABLE t").is_err());
         assert!(one("x", "INT NOT NULL").is_err());
         assert!(one("", "INT").is_err());
-        assert!(create_table_sql("`a`.`t`", &[], &[], Mode::default()).is_err());
-        assert!(create_table_sql("`a`.`t`", &[def("x", "INT", false, None)], &["y".into()], Mode::default()).is_err());
+        assert!(create_table_sql("a", "t", &[], &[], Mode::default()).is_err());
+        assert!(create_table_sql("a", "t", &[def("x", "INT", false, None)], &["y".into()], Mode::default()).is_err());
+        let named = |table: &str| create_table_sql("a", table, &[def("x", "INT", false, None)], &[], Mode::default());
+        assert!(named(&"x".repeat(65)).is_err() && named("t ").is_err() && named("").is_err());
+        assert!(named("t").is_ok());
     }
 
     #[test]
