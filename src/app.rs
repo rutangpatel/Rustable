@@ -1601,7 +1601,6 @@ impl Rustable {
                     self.alter_column = None;
                     self.index_draft = None;
                     self.selected_column = None;
-        self.selected_columns.clear();
                     self.selected_columns.clear();
                     self.structure_search.clear();
                     self.label = label;
@@ -6495,6 +6494,7 @@ Right-click to inspect or remove individual changes",
             _ => None,
         });
         let (preview, has_changes) = column_preview(column, &self.browse.table, &self.changes);
+        let dropped = self.column_drop_staged(&column.name);
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (label, value) in [
                 ("Ordinal position", (index + 1).to_string()),
@@ -6531,7 +6531,7 @@ Right-click to inspect or remove individual changes",
             if has_changes {
                 ui.label(RichText::new(format!("Changes staged · {} to review", crate::icons::shortcut(ui.ctx(), false, "S"))).color(Color32::from_rgb(210,150,50)));
             }
-            if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none(),egui::Button::new("Edit properties…")).clicked() {
+            if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !dropped,egui::Button::new("Edit properties…")).on_disabled_hover_text("Revert the drop to edit this column").clicked() {
                 let mut draft = AlterDraft { table:self.browse.table.clone(),column:column.name.clone(),data_type:column.data_type.clone(),original_type:column.data_type.clone(),not_null:column.not_null,original_not_null:column.not_null,default_kind:0,default_text:String::new(),error:None };
                 if let Some(Change::AlterColumn { data_type, not_null, default, .. }) = self.changes.iter().find(|c|matches!(c,Change::AlterColumn {table,column: name,..} if table == &draft.table && name == &draft.column)) {
                     if let Some(value) = data_type { draft.data_type = value.clone(); }
@@ -6546,9 +6546,10 @@ Right-click to inspect or remove individual changes",
 
             if ui
                 .add_enabled(
-                    schema_editable && !self.safe && self.pending.is_none(),
+                    schema_editable && !self.safe && self.pending.is_none() && !dropped,
                     egui::Button::new("Rename column…"),
                 )
+                .on_disabled_hover_text("Revert the drop to edit this column")
                 .clicked()
             {
                 self.rename_inline = false;
@@ -7070,10 +7071,11 @@ Right-click to inspect or remove individual changes",
                             let droppable: Vec<String> = self.selected_columns.iter().filter_map(|i| self.columns.get(*i))
                                 .filter(|column| !self.column_drop_staged(&column.name)).map(|column| column.name.clone()).collect();
                             let sqlite = self.engine == "SQLite";
+                            let has_pk = self.selected_columns.iter().filter_map(|i| self.columns.get(*i)).any(|column| column.pk);
                             let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "column" } else { "columns" }, crate::icons::shortcut(ui.ctx(), false, "S"));
-                            if ui.add_enabled(schema_editable && !sqlite && !self.safe && self.pending.is_none() && !droppable.is_empty(), egui::Button::new("− Column").min_size(egui::vec2(86.0, 26.0)).corner_radius(7.0))
+                            if ui.add_enabled(schema_editable && !sqlite && !has_pk && !self.safe && self.pending.is_none() && !droppable.is_empty(), egui::Button::new("− Column").min_size(egui::vec2(86.0, 26.0)).corner_radius(7.0))
                                 .on_hover_text(hover)
-                                .on_disabled_hover_text(if sqlite { "Dropping columns is not supported for SQLite yet" } else { "Select columns to remove" })
+                                .on_disabled_hover_text(if sqlite { "Dropping columns is not supported for SQLite yet" } else if has_pk { "Primary key columns cannot be dropped here. Use SQL." } else { "Select columns to remove" })
                                 .clicked()
                             {
                                 for name in droppable {
@@ -7225,6 +7227,7 @@ Right-click to inspect or remove individual changes",
                             && schema_editable
                             && !self.safe
                             && self.pending.is_none()
+                            && !dropped
                         {
                             start_rename = Some((
                                 column.name.clone(),
@@ -7259,7 +7262,8 @@ Right-click to inspect or remove individual changes",
                                     && !self.safe
                                     && self.pending.is_none()
                                     && !column.pk
-                                    && !column.generated,
+                                    && !column.generated
+                                    && !dropped,
                                 |ui| {
                                     ui.spacing_mut().button_padding = egui::vec2(2.0, 1.0);
                                     ui.spacing_mut().interact_size.y = 20.0;
@@ -7322,7 +7326,8 @@ Right-click to inspect or remove individual changes",
                         }
                         if !group.is_empty() {
                             response.context_menu(|ui| {
-                                if ui.button("Revert change").clicked() { revert = Some(group); ui.close(); }
+                                let label = if group.len() > 1 { "Revert all changes to this column" } else { "Revert change" };
+                                if ui.button(label).clicked() { revert = Some(group); ui.close(); }
                             });
                         }
                     });
@@ -7361,7 +7366,7 @@ Right-click to inspect or remove individual changes",
         let Some(column) = self.columns.get(index) else {
             return;
         };
-        if column.pk || column.generated {
+        if column.pk || column.generated || self.column_drop_staged(&column.name) {
             return;
         }
         let name = column.name.clone();
@@ -7416,6 +7421,12 @@ Right-click to inspect or remove individual changes",
             return false;
         }
         let (from, to) = (from.clone(), to.clone());
+        if self.column_drop_staged(&from) {
+            self.error = Some("Revert the drop to edit this column.".into());
+            self.rename = None;
+            self.rename_inline = false;
+            return false;
+        }
         self.changes.retain(|c| !matches!(c, Change::RenameColumn {table, from: old, ..} if table == &self.browse.table && old == &from));
         if from != to {
             self.changes.push(Change::RenameColumn {
@@ -12884,6 +12895,18 @@ mod review_recovery_tests {
         structure_click(&ctx, &mut app, "id", PRIMARY, PLAIN);
         structure_click(&ctx, &mut app, "− Column", PRIMARY, PLAIN);
         assert!(app.changes.is_empty());
+    }
+
+    #[test]
+    fn a_column_with_a_staged_drop_cannot_be_renamed_or_altered() {
+        let ctx = egui::Context::default();
+        let drop = Change::DropColumn { table: "users".into(), column: "name".into() };
+        let mut app = structure_app(vec![drop.clone()], &ctx);
+        app.stage_column_nullability(1, true);
+        app.rename = Some(("name".into(), "other".into()));
+        app.rename_inline = true;
+        assert!(!app.finish_inline_rename());
+        assert_eq!(app.changes, vec![drop]);
     }
 
     #[test]

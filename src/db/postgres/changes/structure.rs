@@ -109,7 +109,18 @@ fn guard(plan: &mut ChangePlan, ty: &TypeSpec) {
         parameters: vec![Value::Text(ty.signature.clone())],
     });
 }
+/// A dropped column must not also be renamed or altered in the same batch, whatever the order.
+fn reject_drop_conflicts(changes: &[Change]) -> Result<(), String> {
+    for change in changes {
+        let Change::DropColumn { table, column } = change else { continue };
+        if changes.iter().any(|other| matches!(other, Change::RenameColumn { table: t, from: c, .. } | Change::AlterColumn { table: t, column: c, .. } if t == table && c == column)) {
+            return Err(format!("Column {column} is dropped and also changed. Unstage one of the changes."));
+        }
+    }
+    Ok(())
+}
 pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<ChangePlan, String> {
+    reject_drop_conflicts(changes)?;
     let mut tables = metadata_tables(&mut driver.client, changes, false)?;
     let mut plan = ChangePlan {
         postgres_server_checks: tables.values().all(|t| t.server_checks),
@@ -308,6 +319,16 @@ pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<Ch
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropping_a_column_conflicts_with_editing_it() {
+        let drop = |c: &str| Change::DropColumn { table: "t".into(), column: c.into() };
+        let rename = Change::RenameColumn { table: "t".into(), from: "a".into(), to: "b".into() };
+        let alter = Change::AlterColumn { table: "t".into(), column: "a".into(), data_type: None, not_null: Some(true), default: None };
+        assert!(reject_drop_conflicts(&[rename.clone(), drop("a")]).is_err());
+        assert!(reject_drop_conflicts(&[drop("a"), alter.clone()]).is_err());
+        assert!(reject_drop_conflicts(&[drop("c"), rename, alter]).is_ok());
+    }
+
     #[test]
     fn type_grammar_cannot_escape_ddl() {
         for input in [

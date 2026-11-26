@@ -236,6 +236,15 @@ fn alter_column(column: &mut ColumnSql, data_type_change: &Option<String>, not_n
     Ok(())
 }
 
+/// Column names of the `PRIMARY KEY (...)` line of `SHOW CREATE TABLE` output.
+fn primary_key_columns(ddl: &str) -> Vec<String> {
+    let Some(start) = ddl.find("PRIMARY KEY (") else { return Vec::new() };
+    let rest = &ddl[start + "PRIMARY KEY (".len()..];
+    let list = rest.split(')').next().unwrap_or("");
+    // Prefix lengths such as `name`(10) contain a ')' only after the name, which is already captured.
+    list.split('`').skip(1).step_by(2).map(|name| name.replace("``", "`")).collect()
+}
+
 /// Builds `ALTER TABLE` clauses for one table from its current definition.
 fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<String>, String> {
     let mut current = columns(ddl, mode)?;
@@ -274,6 +283,7 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
             }
             Change::DropColumn { column, .. } => {
                 if !original.contains(column) { return Err(format!("Column {column} no longer exists. Refresh the table.")); }
+                if primary_key_columns(ddl).contains(column) { return Err("Change the primary key with SQL.".into()); }
                 dropped.push(column.clone());
                 drops.push(format!("DROP COLUMN {}", identifier(column, "Column")?));
             }
@@ -428,6 +438,12 @@ mod tests {
         assert!(is_structure_change(&Change::DropColumn { table: "users".into(), column: "score".into() }));
         assert!(alter(&[Change::DropColumn { table: "users".into(), column: "score".into() }, Change::RenameColumn { table: "users".into(), from: "score".into(), to: "points".into() }]).is_err());
         assert!(alter(&[column_change("score", None, Some(false), None), Change::DropColumn { table: "users".into(), column: "score".into() }]).is_err());
+    }
+
+    #[test]
+    fn primary_key_columns_cannot_be_dropped() {
+        assert_eq!(alter(&[Change::DropColumn { table: "users".into(), column: "id".into() }]).unwrap_err(), "Change the primary key with SQL.");
+        assert!(alter(&[Change::DropColumn { table: "users".into(), column: "name".into() }]).is_ok());
     }
 
     #[test]
