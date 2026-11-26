@@ -106,11 +106,22 @@ impl Rustable {
         self.review_sql.clear();
     }
 
+    pub(super) fn history_position(&self) -> usize { self.change_history.position }
+
+    /// Drops every step after `position`; the caller guarantees `self.changes` is the state at that position.
+    pub(super) fn rewind_change_history(&mut self, position: usize) {
+        let history = &mut self.change_history;
+        if position > history.position { return self.record_changes(); }
+        history.steps.truncate(position);
+        history.position = position;
+        history.current = self.changes.clone();
+    }
+
     pub(super) fn clear_change_history(&mut self) {
         self.change_history.clear();
     }
 
-    fn restore_change_history(&mut self, redo: bool) {
+    pub(super) fn restore_change_history(&mut self, redo: bool) {
         if self.pending.is_some() || self.edit.is_some() {
             return;
         }

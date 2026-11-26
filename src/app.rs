@@ -455,6 +455,8 @@ struct ModifyTable {
     table: String,
     tab: ModifyTab,
     baseline: Vec<Change>,
+    /// Undo-history position when the dialog opened; Cancel rewinds to it.
+    history_position: usize,
     foreign_key: Option<ForeignKeyDraft>,
 }
 
@@ -1266,7 +1268,10 @@ impl Rustable {
         let table = self.browse.table.clone();
         let name = draft.name.trim();
         if name.is_empty() { return Err("Enter a constraint name.".into()); }
-        let taken = self.foreign_keys.iter().any(|key| key.name.eq_ignore_ascii_case(name) && !self.foreign_key_drop_staged(&key.name))
+        if self.foreign_keys.iter().any(|key| key.name.eq_ignore_ascii_case(name) && self.foreign_key_drop_staged(&key.name)) {
+            return Err(format!("The foreign key {name} is being removed. Undo that removal or choose another name."));
+        }
+        let taken = self.foreign_keys.iter().any(|key| key.name.eq_ignore_ascii_case(name))
             || self.changes.iter().any(|c| matches!(c, Change::AddForeignKey { table: t, name: n, .. } if t == &table && n.eq_ignore_ascii_case(name)));
         if taken { return Err(format!("A foreign key named {name} already exists.")); }
         if !self.objects.iter().any(|o| o.name == draft.ref_table && o.kind == "table") { return Err("Choose the referenced table.".into()); }
@@ -1297,12 +1302,23 @@ impl Rustable {
         if self.pending.is_some() && self.browse.table != table { return; }
         let baseline = self.changes.clone();
         if self.browse.table != table { self.open_table(table.clone()); }
-        self.modify_table = Some(ModifyTable { table, tab: ModifyTab::Columns, baseline, foreign_key: None });
+        let history_position = self.history_position();
+        self.modify_table = Some(ModifyTable { table, tab: ModifyTab::Columns, baseline, history_position, foreign_key: None });
     }
 
+    /// Puts this table's changes back to what they were on opening, leaving every other table's untouched.
     fn cancel_modify_table(&mut self, modify: ModifyTable) {
-        self.changes = modify.baseline;
-        self.record_changes();
+        let other = |changes: &[Change]| changes.iter().filter(|c| c.table() != modify.table).cloned().collect::<Vec<_>>();
+        let untouched = other(&self.changes) == other(&modify.baseline);
+        if untouched {
+            self.changes = modify.baseline.clone();
+        } else {
+            let mut restored = other(&self.changes);
+            restored.extend(modify.baseline.iter().filter(|c| c.table() == modify.table).cloned());
+            self.changes = restored;
+        }
+        // Nothing else changed: forget the cancelled steps so Undo cannot bring them back.
+        if untouched { self.rewind_change_history(modify.history_position); } else { self.record_changes(); }
         self.review = None;
         self.changes_preview = None;
         self.changes_preview_error = None;
@@ -1330,6 +1346,10 @@ impl Rustable {
         let blocked = self.changes.iter().any(Change::is_table_change);
         let table = self.browse.table.clone();
         let current = self.table_structure_changes();
+        // The page behind is inert while editing: a screen-sized layer below every window swallows pointer input.
+        egui::Area::new(egui::Id::new((ctx.viewport_id(), "modify-table-blocker"))).order(egui::Order::Background)
+            .fixed_pos(ctx.content_rect().min).sense(egui::Sense::click_and_drag())
+            .show(ctx, |ui| { ui.allocate_rect(ctx.content_rect(), egui::Sense::click_and_drag()); });
         schema_dialog_sized(ctx, "Modify table", "Modify table", MODIFY_DIALOG_WIDTH).open(&mut open).show(ctx, |ui| {
             ui.label(RichText::new(format!("Table {}", plain_table_name(&table))).weak());
             if self.safe { ui.colored_label(ui.visuals().error_fg_color, "Turn off Safe mode to change the structure."); }
@@ -1358,8 +1378,8 @@ impl Rustable {
                 }
                 ui.weak("Staged changes of this table; nothing runs until you review and apply.");
             });
-            self.show_changes_preview(ui, &current, "modify-sql-preview", 140.0);
-            let (cancelled, staged) = schema_dialog_footer(ui, "Stage changes", true);
+            self.show_changes_preview(ui, &current, "modify-sql-preview", 140.0, false);
+            let (cancelled, staged) = schema_dialog_footer(ui, "Done", true);
             cancel = cancelled;
             stage = staged;
         });
@@ -1550,8 +1570,8 @@ impl Rustable {
         // Current keys, the staged drops among them, then staged additions.
         let keys: Vec<(String, String)> = self.foreign_keys.iter().map(|key| (key.name.clone(),
             format!("({}) → {}({})", key.columns.join(", "), key.table, key.referenced_columns.join(", ")))).collect();
-        let staged: Vec<(usize, String, Vec<usize>)> = self.changes.iter().enumerate().filter_map(|(i, c)| match c {
-            Change::AddForeignKey { table: t, .. } if t == &table => describe_change(c).map(|text| (i, text, vec![i])),
+        let staged: Vec<(String, Vec<usize>)> = self.changes.iter().enumerate().filter_map(|(i, c)| match c {
+            Change::AddForeignKey { table: t, .. } if t == &table => describe_change(c).map(|text| (text, vec![i])),
             _ => None,
         }).collect();
         egui::ScrollArea::vertical().id_salt("modify-fks").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1573,7 +1593,7 @@ impl Rustable {
                     });
                 });
             }
-            for (_, text, positions) in &staged {
+            for (text, positions) in &staged {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("+ {}", text.trim_start_matches("Add foreign key "))).color(green));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1585,7 +1605,7 @@ impl Rustable {
     }
 
     /// The stored SQL preview (or its error) when it was planned for exactly `current`.
-    fn show_changes_preview(&self, ui: &mut egui::Ui, current: &[Change], id: &str, max_height: f32) {
+    fn show_changes_preview(&self, ui: &mut egui::Ui, current: &[Change], id: &str, max_height: f32, heading: bool) {
         if let Some((_, error)) = self.changes_preview_error.as_ref().filter(|(changes, _)| changes == current) {
             ui.add_space(4.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1593,6 +1613,7 @@ impl Rustable {
         if let Some((_, sql)) = self.changes_preview.as_ref().filter(|(changes, _)| changes == current) {
             let text = sql.join("\n\n");
             ui.horizontal(|ui| {
+                if heading { ui.strong("SQL preview"); }
                 if clipboard_button(ui).clicked() { ui.ctx().copy_text(text.clone()); }
             });
             egui::ScrollArea::both().id_salt(id).max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
@@ -7405,23 +7426,7 @@ Right-click to inspect or remove individual changes",
                     preview = ui.add_enabled(idle, egui::Button::new("Preview SQL").min_size(egui::vec2(104.0, height)))
                         .on_hover_text("Show the SQL for these changes without applying anything").clicked();
                 });
-                if let Some((_, error)) = self.changes_preview_error.as_ref().filter(|(changes, _)| *changes == current) {
-                    ui.add_space(4.0);
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                if let Some((_, sql)) = self.changes_preview.as_ref().filter(|(changes, _)| *changes == current) {
-                    ui.add_space(6.0);
-                    let text = sql.join("
-
-");
-                    ui.horizontal(|ui| {
-                        ui.strong("SQL preview");
-                        if clipboard_button(ui).clicked() { ui.ctx().copy_text(text.clone()); }
-                    });
-                    egui::ScrollArea::both().id_salt("changes-sql-preview").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(text.as_str()).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
-                    });
-                }
+                self.show_changes_preview(ui, &current, "changes-sql-preview", 200.0, true);
             });
         if let Some(indexes) = &remove {
             // Highest first so earlier positions stay valid.
@@ -8274,6 +8279,8 @@ Right-click to inspect or remove individual changes",
             } else if self.pending.is_some() {
                 // The table is still opening.
                 self.modify_table = Some(modify);
+            } else {
+                self.cancel_modify_table(modify);
             }
         }
         if let Some(mut draft) = self.index_draft.take() {
@@ -10122,7 +10129,7 @@ fn describe_change(change: &Change) -> Option<String> {
 /// A catalog table key for display: `"public"."users"` reads as `public.users`.
 /// The Edit column dialog's draft for a loaded column, starting from any staged edit of it.
 fn alter_draft(table: &str, columns: &[Column], changes: &[Change], name: &str) -> Option<AlterDraft> {
-let column = columns.iter().find(|c| c.name == name)?;
+    let column = columns.iter().find(|c| c.name == name)?;
     let mut draft = AlterDraft { table:table.to_owned(),column:column.name.clone(),data_type:column.data_type.clone(),original_type:column.data_type.clone(),not_null:column.not_null,original_not_null:column.not_null,default_kind:0,default_text:String::new(),error:None };
     if let Some(Change::AlterColumn { data_type, not_null, default, .. }) = changes.iter().find(|c|matches!(c,Change::AlterColumn {table,column: name,..} if table == &draft.table && name == &draft.column)) {
         if let Some(value) = data_type { draft.data_type = value.clone(); }
@@ -10135,6 +10142,7 @@ let column = columns.iter().find(|c| c.name == name)?;
     Some(draft)
 }
 
+/// A catalog table key for display: `"public"."users"` reads as `public.users`.
 fn plain_table_name(key: &str) -> String {
     match key.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).and_then(|inner| inner.split_once("\".\"")) {
         Some((schema, table)) => format!("{}.{}", schema.replace("\"\"", "\""), table.replace("\"\"", "\"")),
@@ -14040,6 +14048,91 @@ mod review_recovery_tests {
         assert_eq!(app.changes, vec![create_orders()]);
     }
 
+    /// One frame of the central panel (a button standing for the table behind the dialog) plus every dialog.
+    fn modify_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>, behind: &mut bool) -> egui::FullOutput {
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+            time: Some(time), events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { if ui.button("Behind").clicked() { *behind = true; } });
+            app.windows(ctx);
+        })
+    }
+    fn modify_click(ctx: &egui::Context, app: &mut Rustable, label: &str) -> bool {
+        let mut behind = false;
+        modify_frame(ctx, app, vec![], &mut behind);
+        let output = modify_frame(ctx, app, vec![], &mut behind);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).center();
+        for pressed in [true, false] {
+            modify_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }], &mut behind);
+        }
+        behind
+    }
+    fn drop_orders_index() -> Change { Change::DropIndex { table: "orders".into(), name: "o_idx".into() } }
+
+    #[test]
+    fn cancel_in_the_dialog_keeps_changes_staged_for_other_tables() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        app.open_modify_table("users".into());
+        app.stage_foreign_key(&fk_draft("fk_o")).unwrap();
+        app.changes.push(drop_orders_index());
+        modify_click(&ctx, &mut app, "Cancel");
+        assert!(app.modify_table.is_none(), "Cancel closes the dialog");
+        assert_eq!(app.changes, vec![drop_orders_index()], "only the dialog's own staged edits are removed");
+    }
+
+    #[test]
+    fn cancel_does_not_leave_the_cancelled_edits_undoable() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        app.open_modify_table("users".into());
+        app.stage_foreign_key(&fk_draft("fk_o")).unwrap();
+        modify_click(&ctx, &mut app, "Cancel");
+        assert!(app.changes.is_empty());
+        app.restore_change_history(false);
+        assert!(app.changes.is_empty(), "Undo after Cancel must not bring the cancelled edits back");
+        app.restore_change_history(true);
+        assert!(app.changes.is_empty(), "nor Redo");
+    }
+
+    #[test]
+    fn switching_tables_under_the_dialog_cancels_it() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        app.open_modify_table("users".into());
+        app.stage_foreign_key(&fk_draft("fk_o")).unwrap();
+        app.changes.push(drop_orders_index());
+        app.browse.table = "orders".into();
+        let mut behind = false;
+        modify_frame(&ctx, &mut app, vec![], &mut behind);
+        assert!(app.modify_table.is_none());
+        assert_eq!(app.changes, vec![drop_orders_index()], "the dialog's edits are cancelled, others kept");
+    }
+
+    #[test]
+    fn the_dialog_blocks_clicks_on_the_page_behind_it() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        assert!(modify_click(&ctx, &mut app, "Behind"), "without the dialog the page is clickable");
+        app.open_modify_table("users".into());
+        assert!(!modify_click(&ctx, &mut app, "Behind"), "with the dialog open the click must not reach the page");
+    }
+
+    #[test]
+    fn a_foreign_key_cannot_reuse_the_name_of_one_being_dropped() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        app.foreign_keys = vec![db::foreign_keys::ForeignKey { name: "fk_old".into(), table: "orders".into(), schema: None,
+            columns: vec!["order_id".into()], referenced_columns: vec!["id".into()] }];
+        app.stage_foreign_key_drop("fk_old");
+        let error = app.stage_foreign_key(&fk_draft("fk_old")).unwrap_err();
+        assert!(error.contains("being removed"), "{error}");
+        assert_eq!(app.changes.len(), 1);
+    }
+
     #[test]
     fn modify_table_dialog_lists_tabs_and_cancel_restores_what_was_staged() {
         let ctx = egui::Context::default();
@@ -14055,11 +14148,11 @@ mod review_recovery_tests {
             }, |ctx| app.windows(ctx)).shapes;
         }
         let has = |label: &str| shapes.iter().any(|s| text_rect(&s.shape, label).is_some());
-        for label in ["Modify table", "Columns", "Indexes", "Foreign keys", "Refresh preview", "Stage changes", "Cancel"] { assert!(has(label), "{label} not shown"); }
+        for label in ["Modify table", "Columns", "Indexes", "Foreign keys", "Refresh preview", "Done", "Cancel"] { assert!(has(label), "{label} not shown"); }
         let title = shapes.iter().find_map(|s| text_rect(&s.shape, "Modify table")).unwrap();
         assert!((title.center().x - 960.0).abs() < 40.0, "centered");
-        let stage = shapes.iter().find_map(|s| text_rect(&s.shape, "Stage changes")).unwrap();
-        assert!(stage.right() - title.center().x > 340.0, "the dialog is about 760px wide");
+        let stage = shapes.iter().find_map(|s| text_rect(&s.shape, "Done")).unwrap();
+        assert!(stage.right() - title.center().x > 300.0, "the dialog is about 760px wide");
         let modify = app.modify_table.take().expect("still open");
         app.cancel_modify_table(modify);
         assert_eq!(app.changes, vec![kept], "Cancel unstages what the dialog staged");
