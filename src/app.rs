@@ -699,6 +699,7 @@ pub struct Rustable {
     selected_column: Option<usize>,
     selected_columns: std::collections::BTreeSet<usize>,
     structure_search: String,
+    structure_search_seen: String,
     field_search: String,
     csv_preview: Option<db::csv_preview::Preview>,
     csv_mapping: csv_mapping::Mapping,
@@ -1828,6 +1829,7 @@ impl Rustable {
             selected_column: None,
             selected_columns: Default::default(),
             structure_search: String::new(),
+            structure_search_seen: String::new(),
             field_search: String::new(),
             csv_preview: None,
             csv_mapping: csv_mapping::Mapping::default(),
@@ -7434,14 +7436,14 @@ Right-click to inspect or remove individual changes",
                 let droppable: Vec<String> = self.selected_indexes.iter().filter_map(|i| self.indexes.get(*i))
                     .filter(|index| matches!(index.origin.as_str(), "c" | "k") && !self.index_drop_staged(&index.name))
                     .map(|index| index.name.clone()).collect();
-                let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "index" } else { "indexes" }, crate::icons::shortcut(ui.ctx(), false, "S"));
+                let hover = format!("Stage removal of {} {}; review in the Changes tab", droppable.len(), if droppable.len() == 1 { "index" } else { "indexes" });
                 if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !droppable.is_empty(),egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(hover).clicked() {
                     let droppable = if self.table_change_blocks_edits() { Vec::new() } else { droppable };
                     for name in droppable { self.changes.push(Change::DropIndex {table:self.browse.table.clone(),name}); }
                     self.record_changes(); self.review=None;
                 }
                 let editable = ready && self.selected_indexes.len() == 1 && self.index_editable(&index);
-                let hint = if editable { format!("Change columns, order or uniqueness; review with {}", crate::icons::shortcut(ui.ctx(), false, "S")) }
+                let hint = if editable { "Change columns, order or uniqueness; review with Review & apply… in the Changes tab".to_string() }
                     else { "Only plain column indexes can be edited here. Use SQL for prefix, expression or full-text indexes.".into() };
                 if ui.add_enabled(editable, egui::Button::new("Edit index…").min_size(egui::vec2(96.0, 26.0)).corner_radius(7)).on_hover_text(hint).on_disabled_hover_text("Only plain column indexes can be edited here.").clicked() {
                     self.index_draft = Some(self.edit_index_draft(&index));
@@ -7567,6 +7569,12 @@ Right-click to inspect or remove individual changes",
         blocked
     }
 
+    /// Only structure changes of one kind are staged, so the batch can be applied on its own.
+    fn structure_batch_separate(&self) -> bool {
+        self.changes.iter().all(|change| self.listed_structure_change(change))
+            && (!self.changes.iter().any(Change::is_table_change) || self.changes.iter().all(Change::is_table_change))
+    }
+
     fn listed_structure_change(&self, change: &Change) -> bool {
         describe_change(change).is_some() && (change.table() == self.browse.table || change.is_table_change())
     }
@@ -7634,8 +7642,7 @@ Right-click to inspect or remove individual changes",
         let idle = self.pending.is_none();
         // Structure changes are reviewed and applied on their own: MySQL commits DDL
         // immediately, so a batch must not carry other tables' or row edits.
-        let separate = self.changes.iter().all(|change| self.listed_structure_change(change))
-            && (!self.changes.iter().any(Change::is_table_change) || self.changes.iter().all(Change::is_table_change));
+        let separate = self.structure_batch_separate();
         let (mut remove, mut discard, mut apply, mut preview) = (None, false, false, false);
         let current = self.table_structure_changes();
         egui::Frame::new()
@@ -7913,6 +7920,16 @@ Right-click to inspect or remove individual changes",
 
     fn structure(&mut self, ui: &mut egui::Ui) {
         ui.style_mut().interaction.selectable_labels = false;
+        // A new search changes which rows are shown, so a selection made before it no longer applies.
+        if self.structure_search != self.structure_search_seen {
+            self.structure_search_seen = self.structure_search.clone();
+            self.selected_columns.clear();
+            self.selected_column = None;
+        }
+        let search = self.structure_search.to_lowercase();
+        let visible: Vec<usize> = crate::search::Query::new(&search)
+            .ranked(self.columns.iter().enumerate(), |(_, column)| (&column.name, ""))
+            .into_iter().map(|(index, _)| index).collect();
         let schema_editable = self.supports_schema_changes();
         egui::Frame::new().fill(ui.visuals().panel_fill)
             .inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
@@ -7926,11 +7943,11 @@ Right-click to inspect or remove individual changes",
                         }
                         let width = ui.available_width();
                         ui.allocate_ui_with_layout(egui::vec2(width, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let droppable: Vec<String> = self.selected_columns.iter().filter_map(|i| self.columns.get(*i))
+                            let droppable: Vec<String> = self.selected_columns.iter().filter(|i| visible.contains(i)).filter_map(|i| self.columns.get(*i))
                                 .filter(|column| !self.column_drop_staged(&column.name)).map(|column| column.name.clone()).collect();
                             let sqlite = self.engine == "SQLite";
-                            let has_pk = self.selected_columns.iter().filter_map(|i| self.columns.get(*i)).any(|column| column.pk);
-                            let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "column" } else { "columns" }, crate::icons::shortcut(ui.ctx(), false, "S"));
+                            let has_pk = self.selected_columns.iter().filter(|i| visible.contains(i)).filter_map(|i| self.columns.get(*i)).any(|column| column.pk);
+                            let hover = format!("Stage removal of {} {}; review in the Changes tab", droppable.len(), if droppable.len() == 1 { "column" } else { "columns" });
                             if ui.add_enabled(schema_editable && !sqlite && !has_pk && !self.safe && self.pending.is_none() && !droppable.is_empty(), egui::Button::new("− Column").min_size(egui::vec2(86.0, 26.0)).corner_radius(7.0))
                                 .on_hover_text(hover)
                                 .on_disabled_hover_text(if sqlite { "Dropping columns is not supported for SQLite yet" } else if has_pk { "Primary key columns cannot be dropped here. Use SQL." } else { "Select columns to remove" })
@@ -7970,14 +7987,6 @@ Right-click to inspect or remove individual changes",
         let mut start_rename = None;
         let mut finish_rename = false;
         let mut cancel_rename = false;
-        let search = self.structure_search.to_lowercase();
-        let visible: Vec<usize> = crate::search::Query::new(&search)
-            .ranked(self.columns.iter().enumerate(), |(_, column)| {
-                (&column.name, "")
-            })
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             TableBuilder::new(ui)
                 .id_salt(("structure-grid", self.active_table_tab, &self.browse.table))
@@ -8177,7 +8186,12 @@ Right-click to inspect or remove individual changes",
                                 self.selected_column = if self.selected_columns.contains(&index) { Some(index) } else { self.selected_columns.last().copied() };
                             } else if modifiers.shift {
                                 let anchor = *self.selected_column.get_or_insert(index);
-                                self.selected_columns = (anchor.min(index)..=anchor.max(index)).collect();
+                                let position = |i: usize| visible.iter().position(|v| *v == i);
+                                // Ranges follow the visible (searched, ranked) row order, not raw column indexes.
+                                self.selected_columns = match (position(anchor), position(index)) {
+                                    (Some(a), Some(b)) => visible[a.min(b)..=a.max(b)].iter().copied().collect(),
+                                    _ => [index].into(),
+                                };
                             } else {
                                 self.selected_columns = [index].into();
                                 self.selected_column = Some(index);
@@ -8421,6 +8435,10 @@ Right-click to inspect or remove individual changes",
         }
         if self.review.is_some() {
             self.submit_changes(false);
+        } else if self.changes.iter().any(|change| describe_change(change).is_some()) {
+            // Structure changes always go through the SQL review and are applied on their own.
+            if self.structure_batch_separate() { self.preview_changes(); }
+            else { self.error = Some("Save or discard the other staged edits first: structure changes are applied on their own.".into()); }
         } else {
             self.dispatch(Command::Plan(self.changes.clone()), Pending::Plan(true));
         }
@@ -10412,7 +10430,6 @@ fn describe_change(change: &Change) -> Option<String> {
     })
 }
 
-/// A catalog table key for display: `"public"."users"` reads as `public.users`.
 /// The Edit column dialog's draft for a loaded column, starting from any staged edit of it.
 fn alter_draft(table: &str, columns: &[Column], changes: &[Change], name: &str) -> Option<AlterDraft> {
     let column = columns.iter().find(|c| c.name == name)?;
@@ -14243,6 +14260,17 @@ mod review_recovery_tests {
     }
 
     #[test]
+    fn shift_select_and_minus_column_only_touch_visible_columns() {
+        let ctx = egui::Context::default();
+        let mut app = structure_app(vec![], &ctx);
+        structure_click(&ctx, &mut app, "id", PRIMARY, PLAIN);
+        app.structure_search = "mail".into();
+        structure_click(&ctx, &mut app, "email", PRIMARY, egui::Modifiers::SHIFT);
+        structure_click(&ctx, &mut app, "− Column", PRIMARY, PLAIN);
+        assert_eq!(app.changes, vec![Change::DropColumn { table: "users".into(), column: "email".into() }]);
+    }
+
+    #[test]
     fn minus_column_is_disabled_for_sqlite() {
         let ctx = egui::Context::default();
         let mut app = structure_app(vec![], &ctx);
@@ -14394,6 +14422,22 @@ mod review_recovery_tests {
         click_text(&ctx, &mut app, "Review & apply…");
         // Plan(false) means preview: the SQL review opens instead of applying directly.
         assert!(matches!(app.pending, Some(Pending::Plan(false))), "pending = {:?}", app.pending.is_some());
+    }
+
+    #[test]
+    fn save_reviews_structure_changes_and_applies_row_edits_directly() {
+        let ctx = egui::Context::default();
+        let drop = || Change::DropColumn { table: "users".into(), column: "name".into() };
+        let row = || Change::DeleteRow { table: "users".into(), original: vec![] };
+        let mut app = panel_app(&ctx, vec![drop()]);
+        app.save_changes(false);
+        assert!(matches!(app.pending, Some(Pending::Plan(false))), "structure save must open the review, never apply");
+        let mut app = panel_app(&ctx, vec![row()]);
+        app.save_changes(false);
+        assert!(matches!(app.pending, Some(Pending::Plan(true))), "row-edit save keeps applying");
+        let mut app = panel_app(&ctx, vec![drop(), row()]);
+        app.save_changes(false);
+        assert!(app.pending.is_none() && app.error.is_some(), "mixed batch must not apply");
     }
 
     #[test]

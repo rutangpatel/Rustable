@@ -932,7 +932,7 @@ fn column_type(input: &str) -> Result<&str, String> {
     Ok(input)
 }
 fn table_name(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() || name.contains(' ') || name.to_ascii_lowercase().starts_with("sqlite_") {
+    if name.trim().is_empty() || name.contains('\0') || name.to_ascii_lowercase().starts_with("sqlite_") {
         return Err("Choose a nonempty table name outside SQLite's reserved namespace.".into());
     }
     Ok(())
@@ -955,7 +955,7 @@ fn plan_table_changes(conn: &Connection, changes: &[Change]) -> Result<ChangePla
                     let mut part = format!("{} {}", quote(&definition.name), column_type(&definition.data_type)?);
                     if definition.not_null { part.push_str(" NOT NULL"); }
                     if let Some(value) = &definition.default {
-                        if matches!(value, Value::Text(s) if s.contains(' ')) || matches!(value, Value::Real(v) if !v.is_finite()) {
+                        if matches!(value, Value::Text(s) if s.contains('\0')) || matches!(value, Value::Real(v) if !v.is_finite()) {
                             return Err("Schema defaults cannot contain NUL or non-finite numbers.".into());
                         }
                         let literal: String = conn.query_row("SELECT quote(?1)", [value], |row| row.get(0)).map_err(|e| e.to_string())?;
