@@ -1146,6 +1146,9 @@ fn plan_changes(conn: &Connection, changes: &[Change]) -> Result<ChangePlan, Str
             });
         }
     }
+    if changes.iter().any(|change| matches!(change, Change::AddForeignKey { .. } | Change::DropForeignKey { .. })) {
+        return Err("Foreign key changes are not supported for SQLite yet".into());
+    }
     if changes.iter().any(|change| matches!(change, Change::DropColumn { .. })) {
         return Err("Dropping columns is not supported for SQLite yet".into());
     }
@@ -2400,6 +2403,12 @@ mod change_tests {
         let conn = connection();
         let drop = Change::DropColumn { table: "t".into(), column: "name".into() };
         assert_eq!(plan_changes(&conn, &[drop]).unwrap_err(), "Dropping columns is not supported for SQLite yet");
+    }
+    #[test]
+    fn foreign_key_changes_are_rejected() {
+        let conn = connection();
+        let drop = Change::DropForeignKey { table: "t".into(), name: "fk".into() };
+        assert_eq!(plan_changes(&conn, &[drop]).unwrap_err(), "Foreign key changes are not supported for SQLite yet");
     }
     fn new_column(name: &str, data_type: &str, not_null: bool, default: Option<Value>) -> ColumnDefinition {
         ColumnDefinition { name: name.into(), data_type: data_type.into(), not_null, default }

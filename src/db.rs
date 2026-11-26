@@ -1642,6 +1642,32 @@ pub enum Change {
         table: String,
         to: String,
     },
+    /// `ref_table` is in the same form as `table`. Actions: see [`foreign_key_action`].
+    AddForeignKey {
+        table: String,
+        name: String,
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+        on_delete: String,
+        on_update: String,
+    },
+    DropForeignKey {
+        table: String,
+        name: String,
+    },
+}
+/// The only referential actions a foreign key may use; anything else is never put into SQL.
+pub const FOREIGN_KEY_ACTIONS: [&str; 4] = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"];
+pub fn foreign_key_action(action: &str) -> Result<&'static str, String> {
+    let wanted = action.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    FOREIGN_KEY_ACTIONS.into_iter().find(|a| *a == wanted).ok_or_else(|| format!("Unsupported foreign key action: {action}"))
+}
+/// Engine-independent shape checks of an AddForeignKey: columns present and paired up.
+pub fn validate_foreign_key(columns: &[String], ref_columns: &[String], on_delete: &str, on_update: &str) -> Result<(&'static str, &'static str), String> {
+    if columns.is_empty() || ref_columns.is_empty() { return Err("Choose at least one column and the column it references.".into()); }
+    if columns.len() != ref_columns.len() { return Err("A foreign key needs as many referenced columns as local columns.".into()); }
+    Ok((foreign_key_action(on_delete)?, foreign_key_action(on_update)?))
 }
 impl Change {
     pub fn table(&self) -> &str {
@@ -1656,7 +1682,9 @@ impl Change {
             | Self::RenameColumn { table, .. }
             | Self::DropColumn { table, .. }
             | Self::CreateTable { table, .. }
-            | Self::RenameTable { table, .. } => table,
+            | Self::RenameTable { table, .. }
+            | Self::AddForeignKey { table, .. }
+            | Self::DropForeignKey { table, .. } => table,
         }
     }
     /// Creating or renaming a whole table: applied on its own, never with other edits.
@@ -2015,6 +2043,17 @@ fn projected_columns<T: Clone>(columns: &[T], names: Option<&[String]>, name: im
 #[cfg(test)]
 mod table_change_tests {
     use super::*;
+    #[test]
+    fn foreign_key_actions_are_allow_listed() {
+        assert_eq!(foreign_key_action("set  null").unwrap(), "SET NULL");
+        assert_eq!(foreign_key_action("cascade").unwrap(), "CASCADE");
+        for bad in ["", "CASCADE; DROP TABLE x", "SET DEFAULT", "SET NULL --"] { assert!(foreign_key_action(bad).is_err(), "{bad}"); }
+        let one = vec!["a".to_string()];
+        assert!(validate_foreign_key(&one, &one, "CASCADE", "RESTRICT").is_ok());
+        assert!(validate_foreign_key(&[], &[], "CASCADE", "RESTRICT").is_err());
+        assert!(validate_foreign_key(&one, &["a".into(), "b".into()], "CASCADE", "RESTRICT").is_err());
+        assert!(validate_foreign_key(&one, &one, "CASCADE", "x").is_err());
+    }
     fn column(name: &str) -> ColumnDefinition {
         ColumnDefinition { name: name.into(), data_type: "INT".into(), not_null: false, default: None }
     }

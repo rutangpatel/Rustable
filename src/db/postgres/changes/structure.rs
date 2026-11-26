@@ -126,6 +126,14 @@ fn table_key(key: &str) -> Result<(&str, &str), String> {
     let parts = regex.captures(key).ok_or("Reload the schema before changing this table")?;
     Ok((parts.get(1).unwrap().as_str(), parts.get(2).unwrap().as_str()))
 }
+/// `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY …`; `table` and `ref_table` are `"schema"."name"` keys.
+fn add_foreign_key_sql(table: &str, name: &str, columns: &[String], ref_table: &str, ref_columns: &[String], on_delete: &str, on_update: &str) -> Result<String, String> {
+    let (on_delete, on_update) = validate_foreign_key(columns, ref_columns, on_delete, on_update)?;
+    table_key(ref_table)?;
+    let list = |names: &[String]| names.iter().map(|n| identifier(n)).collect::<Result<Vec<_>, _>>().map(|v| v.join(", "));
+    Ok(format!("ALTER TABLE {table} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {ref_table} ({}) ON DELETE {on_delete} ON UPDATE {on_update};",
+        identifier(name)?, list(columns)?, list(ref_columns)?))
+}
 fn create_table_sql(name: &str, columns: &[String], primary_key: &[String]) -> String {
     let mut parts = columns.to_vec();
     if !primary_key.is_empty() {
@@ -363,6 +371,17 @@ pub(super) fn plan(driver: &mut PostgresDriver, changes: &[Change]) -> Result<Ch
                     format!("DROP INDEX {}.{};", quote(row.get(0)), quote(row.get(1))),
                 );
             }
+            Change::DropForeignKey { name, .. } => {
+                push(&mut plan, format!("ALTER TABLE {} DROP CONSTRAINT {};", table.name, identifier(name)?));
+            }
+            Change::AddForeignKey { name, columns, ref_table, ref_columns, on_delete, on_update, .. } => {
+                for column in columns {
+                    if !table.columns.iter().any(|entry| entry.name == *column) { return Err(format!("Foreign key column {column} no longer exists")); }
+                }
+                let sql = add_foreign_key_sql(&table.name, name, columns, ref_table, ref_columns, on_delete, on_update)?;
+                if !relation_exists(&mut driver.client, ref_table)? { return Err(format!("Referenced table {} no longer exists", ref_table.replace('"', ""))); }
+                push(&mut plan, sql);
+            }
             _ => {
                 return Err(
                     "Save data edits and structure changes separately for PostgreSQL".into(),
@@ -383,6 +402,15 @@ mod tests {
         assert_eq!(create_table_sql("\"s\".\"t\"", &["\"a\" text".into()], &[]), "CREATE TABLE \"s\".\"t\" (\"a\" text);");
         assert_eq!(rename_table_sql("\"public\".\"t\"", "new \"name").unwrap(), "ALTER TABLE \"public\".\"t\" RENAME TO \"new \"\"name\";");
         assert!(rename_table_sql("\"public\".\"t\"", "").is_err());
+    }
+    #[test]
+    fn foreign_key_sql_is_quoted_and_validated() {
+        let one = |s: &str| vec![s.to_string()];
+        assert_eq!(add_foreign_key_sql("\"public\".\"o\"", "fk \"x", &one("uid"), "\"public\".\"users\"", &one("id"), "set null", "CASCADE").unwrap(),
+            "ALTER TABLE \"public\".\"o\" ADD CONSTRAINT \"fk \"\"x\" FOREIGN KEY (\"uid\") REFERENCES \"public\".\"users\" (\"id\") ON DELETE SET NULL ON UPDATE CASCADE;");
+        assert!(add_foreign_key_sql("\"public\".\"o\"", "f", &one("uid"), "\"public\".\"users\"", &one("id"), "CASCADE; DROP", "CASCADE").is_err());
+        assert!(add_foreign_key_sql("\"public\".\"o\"", "f", &one("uid"), "users", &one("id"), "CASCADE", "CASCADE").is_err());
+        assert!(add_foreign_key_sql("\"public\".\"o\"", "f", &one("uid"), "\"public\".\"users\"", &[], "CASCADE", "CASCADE").is_err());
     }
     #[test]
     fn a_new_table_key_is_one_quoted_schema_and_name() {

@@ -267,7 +267,7 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
     let original: Vec<String> = current.iter().map(|c| c.name.clone()).collect();
     let mut renamed: Vec<(String, String)> = Vec::new();
     let mut touched: Vec<String> = Vec::new();
-    let (mut drops, mut adds, mut indexes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut drops, mut adds, mut indexes, mut keys) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut dropped: Vec<String> = Vec::new();
     for change in changes {
         match change {
@@ -320,6 +320,14 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
                 }
                 indexes.push(format!("ADD {}INDEX {name} ({})", if *unique { "UNIQUE " } else { "" }, keys.join(", ")));
             }
+            Change::DropForeignKey { name, .. } => drops.push(format!("DROP FOREIGN KEY {}", identifier(name, "Constraint")?)),
+            Change::AddForeignKey { name, columns, ref_table, ref_columns, on_delete, on_update, .. } => {
+                for column in columns {
+                    if !original.contains(column) { return Err(format!("Foreign key column {column} no longer exists. Refresh the table.")); }
+                    if renamed.iter().any(|(old, _)| old == column) { return Err(format!("Save the rename of {column} before using it in a foreign key.")); }
+                }
+                keys.push(foreign_key_clause(name, columns, ref_table, ref_columns, on_delete, on_update)?);
+            }
             _ => return Err("Save data edits and structure changes separately.".into()),
         }
     }
@@ -336,12 +344,22 @@ fn table_clauses(ddl: &str, changes: &[&Change], mode: Mode) -> Result<Vec<Strin
     }
     clauses.extend(adds);
     clauses.extend(indexes);
+    clauses.extend(keys);
     Ok(clauses)
+}
+
+/// `ADD CONSTRAINT … FOREIGN KEY …`; the referenced table lives in the same database.
+fn foreign_key_clause(name: &str, columns: &[String], ref_table: &str, ref_columns: &[String], on_delete: &str, on_update: &str) -> Result<String, String> {
+    let (on_delete, on_update) = crate::db::validate_foreign_key(columns, ref_columns, on_delete, on_update)?;
+    let list = |names: &[String]| names.iter().map(|n| identifier(n, "Column")).collect::<Result<Vec<_>, _>>().map(|v| v.join(", "));
+    Ok(format!("ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {on_delete} ON UPDATE {on_update}",
+        identifier(name, "Constraint")?, list(columns)?, identifier(ref_table, "Table")?, list(ref_columns)?))
 }
 
 pub(super) fn is_structure_change(change: &Change) -> bool {
     change.is_table_change() || matches!(change, Change::CreateIndex { .. } | Change::DropIndex { .. } | Change::AlterColumn { .. }
-        | Change::AddColumn { .. } | Change::RenameColumn { .. } | Change::DropColumn { .. })
+        | Change::AddColumn { .. } | Change::RenameColumn { .. } | Change::DropColumn { .. }
+        | Change::AddForeignKey { .. } | Change::DropForeignKey { .. })
 }
 
 /// `CREATE TABLE` for a new InnoDB table named `table` in `schema`.
@@ -459,6 +477,21 @@ mod tests {
     }
     fn column_change(column: &str, data_type: Option<&str>, not_null: Option<bool>, default: Option<Option<Value>>) -> Change {
         Change::AlterColumn { table: "users".into(), column: column.into(), data_type: data_type.map(Into::into), not_null, default }
+    }
+
+    #[test]
+    fn foreign_keys_drop_first_and_add_last() {
+        let add = Change::AddForeignKey { table: "users".into(), name: "fk_o".into(), columns: vec!["id".into()], ref_table: "orders".into(),
+            ref_columns: vec!["user_id".into()], on_delete: "cascade".into(), on_update: "NO ACTION".into() };
+        let drop = Change::DropForeignKey { table: "users".into(), name: "fk_old".into() };
+        let index = Change::DropIndex { table: "users".into(), name: "name_idx".into() };
+        assert_eq!(alter(&[add.clone(), drop, index]).unwrap(),
+            "DROP FOREIGN KEY `fk_old`, DROP INDEX `name_idx`, ADD CONSTRAINT `fk_o` FOREIGN KEY (`id`) REFERENCES `orders` (`user_id`) ON DELETE CASCADE ON UPDATE NO ACTION");
+        let bad = |f: &dyn Fn(&mut Change)| { let mut c = add.clone(); f(&mut c); alter(&[c]).is_err() };
+        assert!(bad(&|c| if let Change::AddForeignKey { on_delete, .. } = c { *on_delete = "CASCADE; DROP TABLE x".into() }));
+        assert!(bad(&|c| if let Change::AddForeignKey { ref_columns, .. } = c { ref_columns.push("b".into()) }));
+        assert!(bad(&|c| if let Change::AddForeignKey { columns, .. } = c { *columns = vec!["missing".into()] }));
+        assert!(bad(&|c| if let Change::AddForeignKey { columns, ref_columns, .. } = c { columns.clear(); ref_columns.clear() }));
     }
 
     #[test]

@@ -435,6 +435,29 @@ struct IndexDraft {
     replaces: Option<String>,
 }
 
+/// A foreign key being defined in the Modify table dialog. `pairs` are (local column, referenced column).
+struct ForeignKeyDraft {
+    name: String,
+    ref_table: String,
+    pairs: Vec<(String, String)>,
+    /// Indexes into `db::FOREIGN_KEY_ACTIONS`.
+    on_delete: usize,
+    on_update: usize,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModifyTab { Columns, Indexes, ForeignKeys }
+
+/// The DataGrip-style Modify table dialog. Edits are staged as they are made;
+/// `baseline` is what was staged on opening, so Cancel can put it back.
+struct ModifyTable {
+    table: String,
+    tab: ModifyTab,
+    baseline: Vec<Change>,
+    foreign_key: Option<ForeignKeyDraft>,
+}
+
 struct AlterDraft {
     table: String,
     column: String,
@@ -706,6 +729,7 @@ pub struct Rustable {
     index_draft: Option<IndexDraft>,
     new_table: Option<NewTableDraft>,
     table_rename: Option<RenameTableDraft>,
+    modify_table: Option<ModifyTable>,
     files_tx: mpsc::Sender<FileAction>,
     files_rx: mpsc::Receiver<FileAction>,
     frame_ms: f32,
@@ -1232,6 +1256,351 @@ impl Rustable {
         Ok(())
     }
 
+    /// Stages a foreign key on the open table after checking everything the UI can know;
+    /// the driver validates again against the live schema when the SQL is planned.
+    fn stage_foreign_key(&mut self, draft: &ForeignKeyDraft) -> Result<(), String> {
+        if self.engine == "SQLite" { return Err("Foreign key changes are not supported for SQLite yet.".into()); }
+        if self.changes.iter().any(Change::is_table_change) {
+            return Err("A table is being created or renamed. Apply or discard that change before adding foreign keys.".into());
+        }
+        let table = self.browse.table.clone();
+        let name = draft.name.trim();
+        if name.is_empty() { return Err("Enter a constraint name.".into()); }
+        let taken = self.foreign_keys.iter().any(|key| key.name.eq_ignore_ascii_case(name) && !self.foreign_key_drop_staged(&key.name))
+            || self.changes.iter().any(|c| matches!(c, Change::AddForeignKey { table: t, name: n, .. } if t == &table && n.eq_ignore_ascii_case(name)));
+        if taken { return Err(format!("A foreign key named {name} already exists.")); }
+        if !self.objects.iter().any(|o| o.name == draft.ref_table && o.kind == "table") { return Err("Choose the referenced table.".into()); }
+        let mut columns: Vec<String> = Vec::new();
+        let mut ref_columns = Vec::new();
+        for (local, referenced) in &draft.pairs {
+            if !self.columns.iter().any(|c| &c.name == local) || self.column_drop_staged(local) { return Err(format!("Column {local} is not available.")); }
+            if columns.contains(local) { return Err(format!("Column {local} is used twice.")); }
+            if referenced.trim().is_empty() { return Err("Enter the referenced column for every pair.".into()); }
+            columns.push(local.clone());
+            ref_columns.push(referenced.trim().to_owned());
+        }
+        let action = |index: usize| db::FOREIGN_KEY_ACTIONS.get(index).copied().unwrap_or("NO ACTION");
+        db::validate_foreign_key(&columns, &ref_columns, action(draft.on_delete), action(draft.on_update))?;
+        self.changes.push(Change::AddForeignKey { table, name: name.to_owned(), columns, ref_table: draft.ref_table.clone(), ref_columns,
+            on_delete: action(draft.on_delete).into(), on_update: action(draft.on_update).into() });
+        self.record_changes();
+        self.review = None;
+        Ok(())
+    }
+
+    fn foreign_key_drop_staged(&self, name: &str) -> bool {
+        self.changes.iter().any(|c| matches!(c, Change::DropForeignKey { table, name: n } if table == &self.browse.table && n == name))
+    }
+
+    /// Opens the Modify table dialog for `table`; it appears once that table is the open one.
+    fn open_modify_table(&mut self, table: String) {
+        if self.pending.is_some() && self.browse.table != table { return; }
+        let baseline = self.changes.clone();
+        if self.browse.table != table { self.open_table(table.clone()); }
+        self.modify_table = Some(ModifyTable { table, tab: ModifyTab::Columns, baseline, foreign_key: None });
+    }
+
+    fn cancel_modify_table(&mut self, modify: ModifyTable) {
+        self.changes = modify.baseline;
+        self.record_changes();
+        self.review = None;
+        self.changes_preview = None;
+        self.changes_preview_error = None;
+    }
+
+    fn stage_foreign_key_drop(&mut self, name: &str) {
+        if self.engine == "SQLite" || self.changes.iter().any(Change::is_table_change) || self.foreign_key_drop_staged(name) { return; }
+        self.changes.push(Change::DropForeignKey { table: self.browse.table.clone(), name: name.to_owned() });
+        self.record_changes();
+        self.review = None;
+    }
+
+    /// Unstages the given change positions (highest first so the rest stay valid).
+    fn unstage(&mut self, positions: &[usize]) {
+        for index in positions.iter().rev() { self.changes.remove(*index); }
+        self.record_changes();
+        self.review = None;
+    }
+
+    fn modify_table_dialog(&mut self, ctx: &egui::Context, mut modify: ModifyTable) {
+        let mut open = true;
+        let (mut stage, mut cancel) = (false, false);
+        let busy = self.add_column.is_some() || self.alter_column.is_some() || self.index_draft.is_some() || self.rename.is_some();
+        let editable = self.supports_schema_changes() && !self.safe && self.pending.is_none() && !busy;
+        let blocked = self.changes.iter().any(Change::is_table_change);
+        let table = self.browse.table.clone();
+        let current = self.table_structure_changes();
+        schema_dialog_sized(ctx, "Modify table", "Modify table", MODIFY_DIALOG_WIDTH).open(&mut open).show(ctx, |ui| {
+            ui.label(RichText::new(format!("Table {}", plain_table_name(&table))).weak());
+            if self.safe { ui.colored_label(ui.visuals().error_fg_color, "Turn off Safe mode to change the structure."); }
+            if blocked { ui.colored_label(ui.visuals().error_fg_color, "A table is being created or renamed. Apply or discard that change first."); }
+            let editable = editable && !blocked;
+            ui.horizontal(|ui| {
+                for (tab, label) in [(ModifyTab::Columns, "Columns"), (ModifyTab::Indexes, "Indexes"), (ModifyTab::ForeignKeys, "Foreign keys")] {
+                    ui.selectable_value(&mut modify.tab, tab, label);
+                }
+            });
+            ui.separator();
+            let green = Color32::from_rgb(70, 170, 90);
+            match modify.tab {
+                ModifyTab::Columns => self.modify_columns_tab(ui, editable, green),
+                ModifyTab::Indexes => self.modify_indexes_tab(ui, editable, green),
+                ModifyTab::ForeignKeys => self.modify_foreign_keys_tab(ui, editable, green, &mut modify.foreign_key),
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("SQL preview");
+                if ui.add_enabled(self.pending.is_none() && !current.is_empty(), egui::Button::new("Refresh preview"))
+                    .on_hover_text("Show the SQL for this table's staged changes without applying anything").clicked() {
+                    self.changes_preview_error = None;
+                    self.dispatch(Command::Plan(current.clone()), Pending::PlanPreview(current.clone()));
+                }
+                ui.weak("Staged changes of this table; nothing runs until you review and apply.");
+            });
+            self.show_changes_preview(ui, &current, "modify-sql-preview", 140.0);
+            let (cancelled, staged) = schema_dialog_footer(ui, "Stage changes", true);
+            cancel = cancelled;
+            stage = staged;
+        });
+        if stage { return; }
+        if cancel || !open { self.cancel_modify_table(modify); } else { self.modify_table = Some(modify); }
+    }
+
+    fn modify_columns_tab(&mut self, ui: &mut egui::Ui, editable: bool, green: Color32) {
+        let columns: Vec<(String, String, bool)> = self.columns.iter().map(|c| (c.name.clone(), c.data_type.clone(), c.pk)).collect();
+        let table = self.browse.table.clone();
+        let adds: Vec<(usize, db::ColumnDefinition)> = self.changes.iter().enumerate().filter_map(|(i, c)| match c {
+            Change::AddColumn { table: t, definition } if t == &table => Some((i, definition.clone())),
+            _ => None,
+        }).collect();
+        let sqlite = self.engine == "SQLite";
+        if ui.add_enabled(editable, egui::Button::new("+ Column")).clicked() {
+            self.add_column = Some(ColumnDraft { table: table.clone(), name: String::new(), data_type: "TEXT".into(), not_null: false,
+                default_kind: 0, default_text: String::new(), error: None });
+        }
+        let row_height = ui.spacing().interact_size.y + 4.0;
+        egui::ScrollArea::vertical().id_salt("modify-columns").max_height(220.0).auto_shrink([false, true])
+            .show_rows(ui, row_height, columns.len() + adds.len(), |ui, range| {
+                for row in range {
+                    let Some((name, data_type, pk)) = columns.get(row) else {
+                        let Some((position, definition)) = adds.get(row - columns.len()) else { continue };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("+ {}", definition.name)).color(green));
+                            ui.weak(&definition.data_type);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(editable, egui::Button::new("Remove")).on_hover_text("Unstage this column").clicked() { self.unstage(&[*position]); }
+                            });
+                        });
+                        continue;
+                    };
+                    let dropped = self.column_drop_staged(name);
+                    ui.horizontal(|ui| {
+                        if dropped { ui.label(RichText::new(name.as_str()).strikethrough().weak()); } else { ui.label(name.as_str()); }
+                        ui.weak(data_type.as_str());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if dropped {
+                                if ui.add_enabled(editable, egui::Button::new("Undo")).clicked() {
+                                    let positions: Vec<usize> = self.changes.iter().enumerate().filter(|(_, c)| matches!(c, Change::DropColumn { table: t, column } if t == &table && column == name)).map(|(i, _)| i).collect();
+                                    self.unstage(&positions);
+                                }
+                                return;
+                            }
+                            let removable = editable && !sqlite && !*pk;
+                            if ui.add_enabled(removable, egui::Button::new("Remove")).on_disabled_hover_text(if *pk { "Primary key columns cannot be dropped here. Use SQL." } else { "Dropping columns is not supported for SQLite yet" }).clicked() {
+                                self.changes.retain(|c| !matches!(c, Change::RenameColumn { table: t, from, .. } if t == &table && from == name)
+                                    && !matches!(c, Change::AlterColumn { table: t, column, .. } if t == &table && column == name));
+                                self.changes.push(Change::DropColumn { table: table.clone(), column: name.clone() });
+                                self.record_changes();
+                                self.review = None;
+                            }
+                            if ui.add_enabled(editable, egui::Button::new("Rename…")).clicked() {
+                                self.rename_inline = false;
+                                self.rename = Some((name.clone(), name.clone()));
+                            }
+                            if ui.add_enabled(editable, egui::Button::new("Edit…")).clicked() { self.alter_column = alter_draft(&self.browse.table, &self.columns, &self.changes, name); }
+                        });
+                    });
+                }
+            });
+    }
+
+    fn modify_indexes_tab(&mut self, ui: &mut egui::Ui, editable: bool, green: Color32) {
+        let table = self.browse.table.clone();
+        if ui.add_enabled(editable && !self.columns.is_empty(), egui::Button::new("+ Index")).clicked() {
+            let first = self.columns[0].name.clone();
+            self.index_draft = Some(IndexDraft { table: table.clone(), name: format!("{}_{}_idx", self.current_table_name(), first),
+                available_columns: self.columns.iter().map(|c| c.name.clone()).collect(), keys: vec![(first, false)], unique: false, replaces: None });
+        }
+        // Staged state per real index, as in the Index view: an edit is DropIndex + CreateIndex.
+        let mut states: std::collections::HashMap<String, (Vec<usize>, bool)> = Default::default();
+        let mut added: Vec<(Vec<usize>, String)> = Vec::new();
+        for group in self.structure_change_groups() {
+            match group.iter().map(|i| &self.changes[*i]).collect::<Vec<_>>()[..] {
+                [Change::DropIndex { name, .. }, Change::CreateIndex { .. }] => { states.insert(name.clone(), (group.clone(), true)); }
+                [Change::DropIndex { name, .. }] => { states.insert(name.clone(), (group.clone(), false)); }
+                [Change::CreateIndex { name, columns, .. }] => added.push((group.clone(), format!("+ {name}  ({})", columns.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ")))),
+                _ => {}
+            }
+        }
+        let indexes: Vec<(String, String, String)> = self.indexes.iter().map(|i| (i.name.clone(), i.columns.join(", "), i.origin.clone())).collect();
+        egui::ScrollArea::vertical().id_salt("modify-indexes").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+            if indexes.is_empty() && added.is_empty() { ui.weak("This table has no indexes."); }
+            for (name, columns, origin) in &indexes {
+                let state = states.get(name);
+                ui.horizontal(|ui| {
+                    match state {
+                        Some((_, false)) => { ui.label(RichText::new(name.as_str()).strikethrough().weak()); }
+                        Some((_, true)) => { ui.label(RichText::new(format!("{name} (edited)")).color(green)); }
+                        None => { ui.label(name.as_str()); }
+                    }
+                    ui.weak(format!("({columns})"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some((positions, _)) = state {
+                            if ui.add_enabled(editable, egui::Button::new("Undo")).clicked() { self.unstage(positions); }
+                        } else if ui.add_enabled(editable && matches!(origin.as_str(), "c" | "k"), egui::Button::new("Remove"))
+                            .on_disabled_hover_text("Constraint-backed indexes are changed with SQL.").clicked() {
+                            self.changes.push(Change::DropIndex { table: table.clone(), name: name.clone() });
+                            self.record_changes();
+                            self.review = None;
+                        }
+                    });
+                });
+            }
+            for (positions, text) in &added {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(text.as_str()).color(green));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(editable, egui::Button::new("Remove")).on_hover_text("Unstage this index").clicked() { self.unstage(positions); }
+                    });
+                });
+            }
+        });
+    }
+
+    fn modify_foreign_keys_tab(&mut self, ui: &mut egui::Ui, editable: bool, green: Color32, draft: &mut Option<ForeignKeyDraft>) {
+        let table = self.browse.table.clone();
+        let sqlite = self.engine == "SQLite";
+        let editable = editable && !sqlite;
+        if sqlite { ui.weak("Foreign key changes are not supported for SQLite yet."); }
+        if draft.is_none() && ui.add_enabled(editable && !self.columns.is_empty(), egui::Button::new("+ Foreign key")).clicked() {
+            let first = self.columns[0].name.clone();
+            *draft = Some(ForeignKeyDraft { name: format!("fk_{}_{}", self.current_table_name(), first), ref_table: String::new(),
+                pairs: vec![(first, String::new())], on_delete: 3, on_update: 3, error: None });
+        }
+        let mut stage = false;
+        let mut close = false;
+        if let Some(form) = draft {
+            egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                egui::Grid::new("modify-fk-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(240.0));
+                    ui.end_row();
+                    ui.label("Referenced table");
+                    let shown = self.objects.iter().find(|o| o.name == form.ref_table).map(|o| o.display_name().to_owned()).unwrap_or_else(|| "Choose a table".into());
+                    egui::ComboBox::from_id_salt("modify-fk-table").selected_text(shown).width(240.0).show_ui(ui, |ui| {
+                        for object in self.objects.iter().filter(|o| o.kind == "table") {
+                            ui.selectable_value(&mut form.ref_table, object.name.clone(), object.display_name());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Columns");
+                    ui.vertical(|ui| {
+                        let mut remove = None;
+                        for (i, (local, referenced)) in form.pairs.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("modify-fk-local", i)).selected_text(local.as_str()).width(150.0).show_ui(ui, |ui| {
+                                    for column in &self.columns { ui.selectable_value(local, column.name.clone(), &column.name); }
+                                });
+                                ui.label("→");
+                                ui.add(egui::TextEdit::singleline(referenced).hint_text("referenced column").desired_width(160.0));
+                                if ui.add_enabled(i > 0, egui::Button::new("×")).on_hover_text("Remove this column pair").clicked() { remove = Some(i); }
+                            });
+                        }
+                        if let Some(i) = remove { form.pairs.remove(i); }
+                        if form.pairs.len() < self.columns.len().min(16) && ui.button("+ Column pair").clicked() {
+                            let next = self.columns.iter().find(|c| !form.pairs.iter().any(|(l, _)| l == &c.name)).map(|c| c.name.clone());
+                            if let Some(next) = next { form.pairs.push((next, String::new())); }
+                        }
+                    });
+                    ui.end_row();
+                    for (label, value, salt) in [("On delete", &mut form.on_delete, "modify-fk-delete"), ("On update", &mut form.on_update, "modify-fk-update")] {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(salt).selected_text(db::FOREIGN_KEY_ACTIONS[*value]).width(150.0).show_ui(ui, |ui| {
+                            for (i, action) in db::FOREIGN_KEY_ACTIONS.iter().enumerate() { ui.selectable_value(value, i, *action); }
+                        });
+                        ui.end_row();
+                    }
+                });
+                if let Some(error) = &form.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                ui.horizontal(|ui| {
+                    stage = ui.add_enabled(editable, crate::controls::primary_button(ui, "Add foreign key")).clicked();
+                    close = ui.button("Cancel").clicked();
+                });
+            });
+        }
+        if stage && let Some(form) = draft.take() {
+            match self.stage_foreign_key(&form) {
+                Ok(()) => {}
+                Err(error) => { *draft = Some(ForeignKeyDraft { error: Some(error), ..form }); }
+            }
+        } else if close {
+            *draft = None;
+        }
+        // Current keys, the staged drops among them, then staged additions.
+        let keys: Vec<(String, String)> = self.foreign_keys.iter().map(|key| (key.name.clone(),
+            format!("({}) → {}({})", key.columns.join(", "), key.table, key.referenced_columns.join(", ")))).collect();
+        let staged: Vec<(usize, String, Vec<usize>)> = self.changes.iter().enumerate().filter_map(|(i, c)| match c {
+            Change::AddForeignKey { table: t, .. } if t == &table => describe_change(c).map(|text| (i, text, vec![i])),
+            _ => None,
+        }).collect();
+        egui::ScrollArea::vertical().id_salt("modify-fks").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+            if keys.is_empty() && staged.is_empty() { ui.weak("This table has no foreign keys."); }
+            for (name, detail) in &keys {
+                let dropped = self.foreign_key_drop_staged(name);
+                ui.horizontal(|ui| {
+                    if dropped { ui.label(RichText::new(name.as_str()).strikethrough().weak()); } else { ui.label(name.as_str()); }
+                    ui.weak(detail.as_str());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if dropped {
+                            if ui.add_enabled(editable, egui::Button::new("Undo")).clicked() {
+                                let positions: Vec<usize> = self.changes.iter().enumerate().filter(|(_, c)| matches!(c, Change::DropForeignKey { table: t, name: n } if t == &table && n == name)).map(|(i, _)| i).collect();
+                                self.unstage(&positions);
+                            }
+                        } else if ui.add_enabled(editable, egui::Button::new("Remove")).clicked() {
+                            self.stage_foreign_key_drop(name);
+                        }
+                    });
+                });
+            }
+            for (_, text, positions) in &staged {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("+ {}", text.trim_start_matches("Add foreign key "))).color(green));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(editable, egui::Button::new("Remove")).on_hover_text("Unstage this foreign key").clicked() { self.unstage(positions); }
+                    });
+                });
+            }
+        });
+    }
+
+    /// The stored SQL preview (or its error) when it was planned for exactly `current`.
+    fn show_changes_preview(&self, ui: &mut egui::Ui, current: &[Change], id: &str, max_height: f32) {
+        if let Some((_, error)) = self.changes_preview_error.as_ref().filter(|(changes, _)| changes == current) {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some((_, sql)) = self.changes_preview.as_ref().filter(|(changes, _)| changes == current) {
+            let text = sql.join("\n\n");
+            ui.horizontal(|ui| {
+                if clipboard_button(ui).clicked() { ui.ctx().copy_text(text.clone()); }
+            });
+            egui::ScrollArea::both().id_salt(id).max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text.as_str()).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+            });
+        }
+    }
+
     fn stage_table_rename(&mut self, draft: &RenameTableDraft) -> Result<(), String> {
         let to = draft.to.trim();
         if self.objects.iter().any(|o| o.name != draft.table && o.display_name().eq_ignore_ascii_case(to)) {
@@ -1474,6 +1843,7 @@ impl Rustable {
             index_draft: None,
             new_table: None,
             table_rename: None,
+            modify_table: None,
             files_tx,
             files_rx,
             frame_ms: 0.0,
@@ -1739,6 +2109,7 @@ impl Rustable {
                     self.index_draft = None;
                     self.new_table = None;
                     self.table_rename = None;
+                    self.modify_table = None;
                     self.selected_column = None;
                     self.selected_columns.clear();
                     self.structure_search.clear();
@@ -2605,6 +2976,7 @@ impl Rustable {
             || self.index_draft.is_some()
             || self.new_table.is_some()
             || self.table_rename.is_some()
+            || self.modify_table.is_some()
             || self.csv_preview.is_some()
             || self.csv_review.is_some()
             || self.sidebar_export.is_some()
@@ -3462,7 +3834,8 @@ Right-click to inspect or remove individual changes",
                                     definition.data_type
                                 )
                             }
-                            Change::CreateTable { .. } | Change::RenameTable { .. } => {
+                            Change::CreateTable { .. } | Change::RenameTable { .. }
+                            | Change::AddForeignKey { .. } | Change::DropForeignKey { .. } => {
                                 describe_change(change).unwrap_or_default()
                             }
                         };
@@ -3683,6 +4056,7 @@ Right-click to inspect or remove individual changes",
                 let mut table_action = None;
                 let mut new_table = false;
                 let mut table_rename: Option<(String, String)> = None;
+                let mut modify_table: Option<String> = None;
                 let can_create = self.can_stage_tables();
                 let create_hint = if self.safe { "Turn off Safe mode to stage table changes." } else { "Stage a new table; the SQL is reviewed before it runs." };
                 let new_table_item = |ui: &mut egui::Ui, new_table: &mut bool| {
@@ -3821,6 +4195,11 @@ Right-click to inspect or remove individual changes",
                                     table_rename = Some((object.name.clone(), object.display_name().to_owned()));
                                     ui.close();
                                 }
+                                if ui.add_enabled(count == 1 && object.kind == "table" && can_create, egui::Button::new("Modify table…"))
+                                    .on_disabled_hover_text(if self.safe { create_hint } else { "Select one table to modify it." }).clicked() {
+                                    modify_table = Some(object.name.clone());
+                                    ui.close();
+                                }
                                 ui.separator();
                                 let label = if count > 1 { format!("Export {count} tables…") } else { "Export…".into() };
                                 if ui.add_enabled(can_export, egui::Button::new(label)).clicked() {
@@ -3852,6 +4231,7 @@ Right-click to inspect or remove individual changes",
                 if let Some((table, current)) = table_rename {
                     self.table_rename = Some(RenameTableDraft { table, to: current.clone(), current, error: None });
                 }
+                if let Some(table) = modify_table { self.open_modify_table(table); }
                 if let Some(action) = table_action { self.sidebar_table_action(action); }
             });
         if !compact { self.shared_preferences_dirty |=
@@ -4223,6 +4603,13 @@ Right-click to inspect or remove individual changes",
                                     .clicked()
                                 {
                                     self.add_insert();
+                            }
+                            if self.view == View::Structure
+                                && ui
+                                    .add_enabled(schema_editable && !self.safe && self.pending.is_none(), egui::Button::new("Modify table…"))
+                                    .clicked()
+                            {
+                                self.open_modify_table(self.browse.table.clone());
                             }
                             if self.view == View::Structure
                                 && ui
@@ -4668,6 +5055,7 @@ Right-click to inspect or remove individual changes",
             || self.index_draft.is_some()
             || self.new_table.is_some()
             || self.table_rename.is_some()
+            || self.modify_table.is_some()
             || self.csv_preview.is_some()
             || self.csv_review.is_some()
             || self.sidebar_export.is_some()
@@ -6719,16 +7107,7 @@ Right-click to inspect or remove individual changes",
                 ui.label(RichText::new(format!("Changes staged · {} to review", crate::icons::shortcut(ui.ctx(), false, "S"))).color(Color32::from_rgb(210,150,50)));
             }
             if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !dropped,egui::Button::new("Edit properties…")).on_disabled_hover_text("Revert the drop to edit this column").clicked() {
-                let mut draft = AlterDraft { table:self.browse.table.clone(),column:column.name.clone(),data_type:column.data_type.clone(),original_type:column.data_type.clone(),not_null:column.not_null,original_not_null:column.not_null,default_kind:0,default_text:String::new(),error:None };
-                if let Some(Change::AlterColumn { data_type, not_null, default, .. }) = self.changes.iter().find(|c|matches!(c,Change::AlterColumn {table,column: name,..} if table == &draft.table && name == &draft.column)) {
-                    if let Some(value) = data_type { draft.data_type = value.clone(); }
-                    if let Some(value) = not_null { draft.not_null = *value; }
-                    match default {
-                        None => {}, Some(None) => draft.default_kind = 1,
-                        Some(Some(value)) => { draft.default_kind = match value { Value::Null => 2,Value::Integer(_) => 3,Value::Real(_) => 4,_ => 5 }; draft.default_text = db::display(value); }
-                    }
-                }
-                self.alter_column = Some(draft);
+                self.alter_column = alter_draft(&self.browse.table, &self.columns, &self.changes, &column.name);
             }
 
             if ui
@@ -7747,6 +8126,7 @@ Right-click to inspect or remove individual changes",
         self.index_draft = None;
         self.new_table = None;
         self.table_rename = None;
+        self.modify_table = None;
         self.status = "Changes discarded".into();
     }
 
@@ -7886,6 +8266,14 @@ Right-click to inspect or remove individual changes",
                 }
             } else if open {
                 self.table_rename = Some(draft);
+            }
+        }
+        if let Some(modify) = self.modify_table.take() {
+            if self.browse.table == modify.table {
+                self.modify_table_dialog(ctx, modify);
+            } else if self.pending.is_some() {
+                // The table is still opening.
+                self.modify_table = Some(modify);
             }
         }
         if let Some(mut draft) = self.index_draft.take() {
@@ -9723,11 +10111,30 @@ fn describe_change(change: &Change) -> Option<String> {
         Change::CreateTable { table, columns, .. } => format!(
             "Create table {} ({} column{})", plain_table_name(table), columns.len(), if columns.len() == 1 { "" } else { "s" }),
         Change::RenameTable { table, to } => format!("Rename table {} → {to}", plain_table_name(table)),
+        Change::AddForeignKey { name, columns, ref_table, ref_columns, on_delete, on_update, .. } => format!(
+            "Add foreign key {name} ({}) → {}({}) ON DELETE {on_delete} ON UPDATE {on_update}",
+            columns.join(", "), plain_table_name(ref_table), ref_columns.join(", ")),
+        Change::DropForeignKey { name, .. } => format!("Remove foreign key {name}"),
         Change::InsertRow { .. } | Change::DeleteRow { .. } | Change::Cell { .. } => return None,
     })
 }
 
 /// A catalog table key for display: `"public"."users"` reads as `public.users`.
+/// The Edit column dialog's draft for a loaded column, starting from any staged edit of it.
+fn alter_draft(table: &str, columns: &[Column], changes: &[Change], name: &str) -> Option<AlterDraft> {
+let column = columns.iter().find(|c| c.name == name)?;
+    let mut draft = AlterDraft { table:table.to_owned(),column:column.name.clone(),data_type:column.data_type.clone(),original_type:column.data_type.clone(),not_null:column.not_null,original_not_null:column.not_null,default_kind:0,default_text:String::new(),error:None };
+    if let Some(Change::AlterColumn { data_type, not_null, default, .. }) = changes.iter().find(|c|matches!(c,Change::AlterColumn {table,column: name,..} if table == &draft.table && name == &draft.column)) {
+        if let Some(value) = data_type { draft.data_type = value.clone(); }
+        if let Some(value) = not_null { draft.not_null = *value; }
+        match default {
+            None => {}, Some(None) => draft.default_kind = 1,
+            Some(Some(value)) => { draft.default_kind = match value { Value::Null => 2,Value::Integer(_) => 3,Value::Real(_) => 4,_ => 5 }; draft.default_text = db::display(value); }
+        }
+    }
+    Some(draft)
+}
+
 fn plain_table_name(key: &str) -> String {
     match key.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).and_then(|inner| inner.split_once("\".\"")) {
         Some((schema, table)) => format!("{}.{}", schema.replace("\"\"", "\""), table.replace("\"\"", "\"")),
@@ -9736,16 +10143,21 @@ fn plain_table_name(key: &str) -> String {
 }
 
 const SCHEMA_DIALOG_WIDTH: f32 = 560.0;
+const MODIFY_DIALOG_WIDTH: f32 = 760.0;
 
 /// Schema editors open centered in the window at a comfortable fixed width.
 fn schema_dialog(ctx: &egui::Context, title: &str, id: &str) -> egui::Window<'static> {
+    schema_dialog_sized(ctx, title, id, SCHEMA_DIALOG_WIDTH)
+}
+
+fn schema_dialog_sized(ctx: &egui::Context, title: &str, id: &str, width: f32) -> egui::Window<'static> {
     egui::Window::new(title.to_owned())
         .id(egui::Id::new((ctx.viewport_id(), id.to_owned())))
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .collapsible(false)
         .resizable(false)
-        .min_width(SCHEMA_DIALOG_WIDTH)
-        .max_width(SCHEMA_DIALOG_WIDTH)
+        .min_width(width)
+        .max_width(width)
 }
 
 /// Right-aligned footer: plain Cancel, then the stage action as the primary button.
@@ -13575,6 +13987,82 @@ mod review_recovery_tests {
         assert!(crate::session_windows::launcher_tests::filled_behind(&shapes, "Cancel", accent), "Cancel is the primary button");
         let error = ctx.style().visuals.error_fg_color;
         assert!(!crate::session_windows::launcher_tests::filled_behind(&shapes, "Drop 1 table", error), "Drop is not a filled call to action");
+    }
+
+    fn mysql_app(ctx: &egui::Context, changes: Vec<Change>) -> Rustable {
+        let mut app = panel_app(ctx, changes);
+        app.engine = "MySQL".into();
+        let object = |name: &str| Object { schema: None, display_name: None, metadata_error: None, columns: Vec::new(),
+            name: name.into(), kind: "table".into(), ddl: String::new() };
+        app.objects = vec![object("users"), object("orders")];
+        app.columns = vec![db::Column { name: "id".into(), data_type: "int".into(), not_null: true, default: String::new(), pk: true, generated: false },
+            db::Column { name: "order_id".into(), data_type: "int".into(), not_null: false, default: String::new(), pk: false, generated: false }];
+        app
+    }
+    fn fk_draft(name: &str) -> ForeignKeyDraft {
+        ForeignKeyDraft { name: name.into(), ref_table: "orders".into(), pairs: vec![("order_id".into(), "id".into())], on_delete: 1, on_update: 3, error: None }
+    }
+
+    #[test]
+    fn foreign_key_changes_read_as_plain_sentences() {
+        let add = Change::AddForeignKey { table: "users".into(), name: "fk_o".into(), columns: vec!["order_id".into()], ref_table: "\"public\".\"orders\"".into(),
+            ref_columns: vec!["id".into()], on_delete: "CASCADE".into(), on_update: "NO ACTION".into() };
+        assert_eq!(describe_change(&add).unwrap(), "Add foreign key fk_o (order_id) → public.orders(id) ON DELETE CASCADE ON UPDATE NO ACTION");
+        assert_eq!(describe_change(&Change::DropForeignKey { table: "users".into(), name: "fk_o".into() }).unwrap(), "Remove foreign key fk_o");
+    }
+
+    #[test]
+    fn staging_a_foreign_key_validates_before_pushing() {
+        let ctx = egui::Context::default();
+        let mut app = mysql_app(&ctx, vec![]);
+        app.stage_foreign_key(&fk_draft("fk_o")).unwrap();
+        assert_eq!(app.changes, vec![Change::AddForeignKey { table: "users".into(), name: "fk_o".into(), columns: vec!["order_id".into()],
+            ref_table: "orders".into(), ref_columns: vec!["id".into()], on_delete: "CASCADE".into(), on_update: "NO ACTION".into() }]);
+        assert!(app.stage_foreign_key(&fk_draft("FK_O")).is_err(), "names are unique per table");
+        let mut missing = fk_draft("x"); missing.ref_table = "nope".into();
+        assert!(app.stage_foreign_key(&missing).is_err());
+        let mut blank = fk_draft("y"); blank.pairs[0].1 = "  ".into();
+        assert!(app.stage_foreign_key(&blank).is_err());
+        let mut unknown = fk_draft("z"); unknown.pairs[0].0 = "ghost".into();
+        assert!(app.stage_foreign_key(&unknown).is_err());
+        assert!(app.stage_foreign_key(&fk_draft("")).is_err());
+        assert_eq!(app.changes.len(), 1, "failed attempts stage nothing");
+    }
+
+    #[test]
+    fn foreign_keys_are_refused_for_sqlite_and_while_a_table_change_is_staged() {
+        let ctx = egui::Context::default();
+        let mut app = sqlite_app(&ctx, vec![]);
+        assert!(app.stage_foreign_key(&fk_draft("fk_o")).unwrap_err().contains("SQLite"));
+        let mut app = mysql_app(&ctx, vec![create_orders()]);
+        assert!(app.stage_foreign_key(&fk_draft("fk_o")).is_err());
+        app.stage_foreign_key_drop("fk_old");
+        assert_eq!(app.changes, vec![create_orders()]);
+    }
+
+    #[test]
+    fn modify_table_dialog_lists_tabs_and_cancel_restores_what_was_staged() {
+        let ctx = egui::Context::default();
+        let kept = Change::DropIndex { table: "users".into(), name: "id_index".into() };
+        let mut app = mysql_app(&ctx, vec![kept.clone()]);
+        app.open_modify_table("users".into());
+        app.stage_foreign_key(&fk_draft("fk_o")).unwrap();
+        let mut shapes = Vec::new();
+        for frame in 0..4 {
+            shapes = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                time: Some(frame as f64), ..Default::default()
+            }, |ctx| app.windows(ctx)).shapes;
+        }
+        let has = |label: &str| shapes.iter().any(|s| text_rect(&s.shape, label).is_some());
+        for label in ["Modify table", "Columns", "Indexes", "Foreign keys", "Refresh preview", "Stage changes", "Cancel"] { assert!(has(label), "{label} not shown"); }
+        let title = shapes.iter().find_map(|s| text_rect(&s.shape, "Modify table")).unwrap();
+        assert!((title.center().x - 960.0).abs() < 40.0, "centered");
+        let stage = shapes.iter().find_map(|s| text_rect(&s.shape, "Stage changes")).unwrap();
+        assert!(stage.right() - title.center().x > 340.0, "the dialog is about 760px wide");
+        let modify = app.modify_table.take().expect("still open");
+        app.cancel_modify_table(modify);
+        assert_eq!(app.changes, vec![kept], "Cancel unstages what the dialog staged");
     }
 
     #[test]
