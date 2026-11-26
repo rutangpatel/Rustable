@@ -556,6 +556,8 @@ pub struct Rustable {
     active_table_tab: Option<u64>,
     next_table_tab_id: u64,
     selected_index: Option<usize>,
+    /// Every selected index row; `selected_index` stays the anchor for the inspector.
+    selected_indexes: std::collections::BTreeSet<usize>,
     table: Arc<Grid>,
     table_loaded: bool,
     tabs: Vec<QueryTab>,
@@ -1260,6 +1262,7 @@ impl Rustable {
             active_table_tab: None,
             next_table_tab_id: 0,
             selected_index: None,
+            selected_indexes: Default::default(),
             table: Arc::default(),
             table_loaded: false,
             tabs,
@@ -1613,7 +1616,7 @@ impl Rustable {
                     self.columns.clear();
                     self.indexes.clear();
                     self.triggers.clear();
-                    self.selected_index = None;
+                    self.selected_index = None; self.selected_indexes.clear();
                     self.browse = Browse::default();
                     self.table_tabs.clear();
                     self.active_table_tab = None;
@@ -1960,7 +1963,7 @@ impl Rustable {
         self.foreign_keys.clear();
         self.selected = None;
         self.row_selection.clear();
-        self.selected_index = None;
+        self.selected_index = None; self.selected_indexes.clear();
         self.active_table_tab = None;
         self.filter_rules.clear();
         self.filter_rules_original.clear();
@@ -2045,7 +2048,7 @@ impl Rustable {
         self.indexes.clear();
         self.triggers.clear();
         self.foreign_keys.clear();
-        self.selected_index = None;
+        self.selected_index = None; self.selected_indexes.clear();
         self.selected_column = None;
         self.row_selection.clear();
         self.selected = None;
@@ -6548,19 +6551,25 @@ Right-click to inspect or remove individual changes",
             .inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 26.0;
-            ui.label(RichText::new(format!("{} indexes", self.indexes.len())).weak());
+            let count = self.indexes.len();
+            ui.label(RichText::new(format!("{count} {}", if count == 1 { "index" } else { "indexes" })).weak());
             if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !self.columns.is_empty(),egui::Button::new("+ Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).clicked() {
                 let first = self.columns[0].name.clone();
                 self.index_draft = Some(IndexDraft {table:self.browse.table.clone(),name:format!("{}_{}_idx",self.current_table_name(),first),available_columns:self.columns.iter().map(|c|c.name.clone()).collect(),keys:vec![(first,false)],unique:false,replaces:None});
             }
             if let Some(index) = self.selected_index.and_then(|i|self.indexes.get(i)).cloned() {
-                let staged = self.changes.iter().any(|c|matches!(c,Change::DropIndex {table,name} if table == &self.browse.table && name == &index.name));
+                let staged = self.index_drop_staged(&index.name);
                 let ready = schema_editable && !self.safe && self.pending.is_none() && !staged;
                 // "k": MySQL keys with prefixes, expressions or FULLTEXT/SPATIAL can be dropped, not re-created here.
-                if ui.add_enabled(ready && matches!(index.origin.as_str(), "c" | "k"),egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(format!("Stage index removal; review with {}", crate::icons::shortcut(ui.ctx(), false, "S"))).clicked() {
-                    self.changes.push(Change::DropIndex {table:self.browse.table.clone(),name:index.name.clone()}); self.record_changes(); self.review=None;
+                let droppable: Vec<String> = self.selected_indexes.iter().filter_map(|i| self.indexes.get(*i))
+                    .filter(|index| matches!(index.origin.as_str(), "c" | "k") && !self.index_drop_staged(&index.name))
+                    .map(|index| index.name.clone()).collect();
+                let hover = format!("Stage removal of {} {}; review with {}", droppable.len(), if droppable.len() == 1 { "index" } else { "indexes" }, crate::icons::shortcut(ui.ctx(), false, "S"));
+                if ui.add_enabled(schema_editable && !self.safe && self.pending.is_none() && !droppable.is_empty(),egui::Button::new("− Index").min_size(egui::vec2(78.0, 26.0)).corner_radius(7)).on_hover_text(hover).clicked() {
+                    for name in droppable { self.changes.push(Change::DropIndex {table:self.browse.table.clone(),name}); }
+                    self.record_changes(); self.review=None;
                 }
-                let editable = ready && index.origin == "c"
+                let editable = ready && index.origin == "c" && self.selected_indexes.len() == 1
                     // Only the MySQL driver marks prefix/descending/expression keys as "k".
                     && matches!(self.engine.as_str(), "MySQL" | "MariaDB")
                     && index.columns.iter().all(|name| self.columns.iter().any(|column| &column.name == name));
@@ -6576,8 +6585,25 @@ Right-click to inspect or remove individual changes",
             }
         });
         });
-        self.staged_structure_panel(ui);
-        if self.indexes.is_empty() {
+        self.pending_changes_bar(ui);
+        // Staged state per real row; staged creates are shown after the real rows.
+        let table = self.browse.table.clone();
+        // name -> (change positions, is an edit pair)
+        let mut states: std::collections::HashMap<String, (Vec<usize>, bool)> = Default::default();
+        let mut pending_rows: Vec<(Vec<usize>, String, String, bool)> = Vec::new();
+        for group in self.structure_change_groups() {
+            match group.iter().map(|i| &self.changes[*i]).collect::<Vec<_>>()[..] {
+                [Change::DropIndex { name, .. }, Change::CreateIndex { .. }] => { states.insert(name.clone(), (group.clone(), true)); }
+                [Change::DropIndex { name, .. }] => { states.insert(name.clone(), (group.clone(), false)); }
+                [Change::CreateIndex { name, columns, unique, .. }] => pending_rows.push((group.clone(), format!("+ {name}"),
+                    columns.iter().map(|(c, desc)| if *desc { format!("{c} DESC") } else { c.clone() }).collect::<Vec<_>>().join(", "), *unique)),
+                _ => {}
+            }
+        }
+        let real_rows = self.indexes.len();
+        let error_color = ui.visuals().error_fg_color;
+        let mut revert: Option<Vec<usize>> = None;
+        if self.indexes.is_empty() && pending_rows.is_empty() {
             ui.label(if self.engine == "SQLite" { "This table has no separate indexes. SQLite rowid primary keys do not create a separate index." } else { "This table has no indexes." });
             return;
         }
@@ -6589,7 +6615,7 @@ Right-click to inspect or remove individual changes",
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     TableBuilder::new(ui)
-                        .id_salt(("indexes", self.active_table_tab, &self.browse.table))
+                        .id_salt(("indexes", self.active_table_tab, &table))
                         .striped(true)
                         .resizable(true)
                         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -6607,48 +6633,96 @@ Right-click to inspect or remove individual changes",
                             }
                         })
                         .body(|body| {
-                            body.rows(24.0, self.indexes.len(), |mut row| {
+                            body.rows(24.0, real_rows + pending_rows.len(), |mut row| {
                                 let i = row.index();
-                                let index = &self.indexes[i];
+                                let (name, columns, unique, origin, partial, color, strike, group) = if let Some(index) = self.indexes.get(i) {
+                                    let state = states.get(&index.name);
+                                    let kind = match index.origin.as_str() { "pk" => "Primary key", "u" => "Constraint", _ => "Index" };
+                                    let (color, origin) = match state {
+                                        Some((_, true)) => (Some(Color32::from_rgb(210, 150, 50)), "Modified"),
+                                        Some((_, false)) => (Some(error_color), kind),
+                                        None => (None, kind),
+                                    };
+                                    (index.name.clone(), index.columns.join(", "), index.unique, origin, index.partial, color, matches!(state, Some((_, false))), state.map(|(g, _)| g.clone()))
+                                } else {
+                                    let (group, name, columns, unique) = &pending_rows[i - real_rows];
+                                    (name.clone(), columns.clone(), *unique, "Pending", false, Some(Color32::from_rgb(90, 170, 90)), false, Some(group.clone()))
+                                };
                                 row.set_hovered(false);
-                                row.set_selected(self.selected_index == Some(i));
-                                row.col(|ui| {
-                                    index_cell(ui, RichText::new(&index.name).monospace());
-                                });
-                                row.col(|ui| {
-                                    index_cell(
-                                        ui,
-                                        RichText::new(index.columns.join(", ")).monospace(),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    index_cell(
-                                        ui,
-                                        RichText::new(if index.unique { "YES" } else { "NO" }),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    index_cell(
-                                        ui,
-                                        RichText::new(match index.origin.as_str() {
-                                            "pk" => "Primary key",
-                                            "u" => "Constraint",
-                                            _ => "Index",
-                                        }),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    index_cell(
-                                        ui,
-                                        RichText::new(if index.partial { "YES" } else { "NO" }),
-                                    );
-                                });
-                                if primary_pressed(&row.response()) {
-                                    self.selected_index = Some(i);
+                                row.set_selected(self.selected_indexes.contains(&i));
+                                let styled = |text: RichText| {
+                                    let text = if let Some(color) = color { text.color(color) } else { text };
+                                    if strike { text.strikethrough() } else { text }
+                                };
+                                row.col(|ui| { index_cell(ui, styled(RichText::new(&name).monospace())); });
+                                row.col(|ui| { index_cell(ui, styled(RichText::new(&columns).monospace())); });
+                                row.col(|ui| { index_cell(ui, styled(RichText::new(if unique { "YES" } else { "NO" }))); });
+                                row.col(|ui| { index_cell(ui, styled(RichText::new(origin))); });
+                                row.col(|ui| { index_cell(ui, styled(RichText::new(if partial { "YES" } else { "NO" }))); });
+                                let response = row.response();
+                                if i < real_rows && primary_pressed(&response) {
+                                    let modifiers = response.ctx.input(|input| input.modifiers);
+                                    if modifiers.command {
+                                        if !self.selected_indexes.remove(&i) { self.selected_indexes.insert(i); }
+                                        self.selected_index = Some(i);
+                                    } else if modifiers.shift {
+                                        let anchor = self.selected_index.unwrap_or(i);
+                                        self.selected_indexes = (anchor.min(i)..=anchor.max(i)).collect();
+                                    } else {
+                                        self.selected_indexes = [i].into();
+                                        self.selected_index = Some(i);
+                                    }
+                                }
+                                if let Some(group) = group {
+                                    response.context_menu(|ui| {
+                                        if ui.button("Revert change").clicked() { revert = Some(group); ui.close(); }
+                                    });
                                 }
                             });
                         });
                 });
+        });
+        if let Some(group) = revert {
+            // Highest first so earlier positions stay valid.
+            for index in group.iter().rev() { self.changes.remove(*index); }
+            self.record_changes();
+            self.review = None;
+        }
+    }
+
+    /// Staged structure changes of the current table, as the change positions each stands for:
+    /// an index edit is DropIndex immediately followed by CreateIndex on the same table, one change.
+    fn structure_change_groups(&self) -> Vec<Vec<usize>> {
+        let mut groups = Vec::new();
+        let mut skip = None;
+        for (index, change) in self.changes.iter().enumerate() {
+            if skip == Some(index) || change.table() != self.browse.table || describe_change(change).is_none() { continue; }
+            if let Change::DropIndex { table, .. } = change
+                && let Some(Change::CreateIndex { table: next, .. }) = self.changes.get(index + 1)
+                && next == table
+            {
+                groups.push(vec![index, index + 1]);
+                skip = Some(index + 1);
+            } else {
+                groups.push(vec![index]);
+            }
+        }
+        groups
+    }
+
+    fn index_drop_staged(&self, name: &str) -> bool {
+        self.changes.iter().any(|c| matches!(c, Change::DropIndex { table, name: n } if table == &self.browse.table && n == name))
+    }
+
+    /// One line: how many structure changes are staged for this table, and a way to review them.
+    fn pending_changes_bar(&mut self, ui: &mut egui::Ui) {
+        let count = self.structure_change_groups().len();
+        if count == 0 { return; }
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(format!("{count} pending change{}", if count == 1 { "" } else { "s" }));
+                if ui.button("View changes").clicked() { self.change_table_view(View::Changes); }
+            });
         });
     }
 
@@ -12547,6 +12621,81 @@ mod review_recovery_tests {
             panel_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
+    }
+
+    fn index_frame(ctx: &egui::Context, app: &mut Rustable, events: Vec<egui::Event>, held: egui::Modifiers) -> egui::FullOutput {
+        let time = ctx.input(|input| input.time) + 1.0 / 60.0;
+        ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(time), events, modifiers: held, ..Default::default()
+        }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| { app.index_view(ui); }); })
+    }
+    fn index_click(ctx: &egui::Context, app: &mut Rustable, label: &str, button: egui::PointerButton, modifiers: egui::Modifiers) {
+        index_frame(ctx, app, vec![], PLAIN);
+        let output = index_frame(ctx, app, vec![], PLAIN);
+        let pos = output.shapes.iter().find_map(|s| text_rect(&s.shape, label)).unwrap_or_else(|| panic!("{label} not shown")).center();
+        for pressed in [true, false] {
+            index_frame(ctx, app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers }], modifiers);
+        }
+    }
+    fn index_shows(ctx: &egui::Context, app: &mut Rustable, label: &str) -> bool {
+        index_frame(ctx, app, vec![], PLAIN);
+        index_frame(ctx, app, vec![], PLAIN).shapes.iter().any(|s| text_rect(&s.shape, label).is_some())
+    }
+    fn index_app(changes: Vec<Change>, ctx: &egui::Context) -> Rustable {
+        let mut app = panel_app(ctx, changes);
+        app.engine = "MySQL".into();
+        app.objects = vec![crate::db::Object { schema: None, display_name: None, metadata_error: None, columns: vec![],
+            name: "users".into(), kind: "table".into(), ddl: String::new() }];
+        let index = |name: &str, origin: &str| crate::db::Index { name: name.into(), unique: false, origin: origin.into(),
+            partial: false, columns: vec!["name".into()], ddl: String::new() };
+        app.indexes = vec![index("PRIMARY", "pk"), index("by_a", "c"), index("by_b", "c")];
+        app
+    }
+    const PLAIN: egui::Modifiers = egui::Modifiers::NONE;
+    const PRIMARY: egui::PointerButton = egui::PointerButton::Primary;
+
+    #[test]
+    fn ctrl_click_selects_several_indexes_and_one_click_stages_every_drop() {
+        let ctx = egui::Context::default();
+        let mut app = index_app(vec![], &ctx);
+        index_click(&ctx, &mut app, "by_a", PRIMARY, egui::Modifiers::COMMAND);
+        index_click(&ctx, &mut app, "by_b", PRIMARY, egui::Modifiers::COMMAND);
+        index_click(&ctx, &mut app, "− Index", PRIMARY, PLAIN);
+        assert_eq!(app.changes, vec![
+            Change::DropIndex { table: "users".into(), name: "by_a".into() },
+            Change::DropIndex { table: "users".into(), name: "by_b".into() },
+        ]);
+    }
+
+    #[test]
+    fn right_click_revert_unstages_a_pending_create_row() {
+        let ctx = egui::Context::default();
+        let create = Change::CreateIndex { table: "users".into(), name: "fresh".into(), columns: vec![("name".into(), false)], unique: false };
+        let mut app = index_app(vec![create], &ctx);
+        assert!(index_shows(&ctx, &mut app, "+ fresh") && index_shows(&ctx, &mut app, "Pending"), "pending row");
+        assert!(index_shows(&ctx, &mut app, "View changes") && index_shows(&ctx, &mut app, "1 pending change"), "compact bar");
+        index_click(&ctx, &mut app, "+ fresh", egui::PointerButton::Secondary, PLAIN);
+        index_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
+        assert!(app.changes.is_empty());
+    }
+
+    #[test]
+    fn reverting_a_modified_index_removes_both_halves_and_dropped_rows_show_state() {
+        let ctx = egui::Context::default();
+        let edit = vec![
+            Change::DropIndex { table: "users".into(), name: "by_a".into() },
+            Change::CreateIndex { table: "users".into(), name: "by_a".into(), columns: vec![("name".into(), true)], unique: true },
+            Change::DropIndex { table: "users".into(), name: "by_b".into() },
+        ];
+        let mut app = index_app(edit, &ctx);
+        assert!(index_shows(&ctx, &mut app, "Modified") && index_shows(&ctx, &mut app, "2 pending changes"));
+        index_click(&ctx, &mut app, "by_a", egui::PointerButton::Secondary, PLAIN);
+        index_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
+        assert_eq!(app.changes, vec![Change::DropIndex { table: "users".into(), name: "by_b".into() }]);
+        index_click(&ctx, &mut app, "by_b", egui::PointerButton::Secondary, PLAIN);
+        index_click(&ctx, &mut app, "Revert change", PRIMARY, PLAIN);
+        assert!(app.changes.is_empty());
     }
 
     fn staged_pair() -> Vec<Change> {
