@@ -618,7 +618,7 @@ pub struct Rustable {
     review: Option<ChangePlan>,
     review_sql: Vec<String>,
     changes_preview: Option<(Vec<Change>, Vec<String>)>,
-    changes_preview_error: Option<String>,
+    changes_preview_error: Option<(Vec<Change>, String)>,
     rename: Option<(String, String)>,
     rename_inline: bool,
     rename_focus: bool,
@@ -1515,7 +1515,9 @@ impl Rustable {
             }
             match result {
                 Ok(Payload::Databases(names)) => { self.navigator.databases = names; self.navigator.loaded = true; }
-                Err(e) if matches!(pending, Some(Pending::PlanPreview(_))) => self.changes_preview_error = Some(e),
+                Err(e) if matches!(pending, Some(Pending::PlanPreview(_))) => {
+                    if let Some(Pending::PlanPreview(changes)) = pending { self.changes_preview_error = Some((changes, e)); }
+                }
                 Err(e) => {
                     if matches!(pending, Some(Pending::Connect(_) | Pending::ConnectProfile { .. })) { self.protection.connection_failed(); }
                     if matches!(pending, Some(Pending::Table)) {
@@ -6719,22 +6721,21 @@ Right-click to inspect or remove individual changes",
                     preview = ui.add_enabled(idle, egui::Button::new("Preview SQL").min_size(egui::vec2(104.0, height)))
                         .on_hover_text("Show the SQL for these changes without applying anything").clicked();
                 });
-                if let Some(error) = &self.changes_preview_error {
+                if let Some((_, error)) = self.changes_preview_error.as_ref().filter(|(changes, _)| *changes == current) {
                     ui.add_space(4.0);
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if let Some((_, sql)) = self.changes_preview.as_ref().filter(|(changes, _)| *changes == current) {
                     ui.add_space(6.0);
+                    let text = sql.join("
+
+");
                     ui.horizontal(|ui| {
                         ui.strong("SQL preview");
-                        if clipboard_button(ui).clicked() { ui.ctx().copy_text(sql.join("
-
-")); }
+                        if clipboard_button(ui).clicked() { ui.ctx().copy_text(text.clone()); }
                     });
                     egui::ScrollArea::both().id_salt("changes-sql-preview").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(sql.join("
-
-")).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
+                        ui.add(egui::Label::new(RichText::new(text.as_str()).monospace()).wrap_mode(egui::TextWrapMode::Extend).selectable(true));
                     });
                 }
             });
@@ -12595,6 +12596,32 @@ mod review_recovery_tests {
         assert!(shown(&mut app), "current preview is shown");
         app.changes.pop();
         assert!(!shown(&mut app), "stale preview must be hidden");
+    }
+
+    #[test]
+    fn stale_preview_error_is_hidden_when_the_staged_list_changes() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, staged_pair());
+        app.changes_preview_error = Some((staged_pair(), "boom-error".into()));
+        panel_frame(&ctx, &mut app, vec![]);
+        let shown = |app: &mut Rustable| panel_frame(&ctx, app, vec![]).shapes.iter().any(|s| text_rect(&s.shape, "boom-error").is_some());
+        assert!(shown(&mut app), "current error is shown");
+        app.changes.pop();
+        assert!(!shown(&mut app), "stale error must be hidden");
+    }
+
+    #[test]
+    fn changes_tab_still_defers_for_a_dirty_draft_but_not_for_staged_changes() {
+        let ctx = egui::Context::default();
+        let mut app = panel_app(&ctx, staged_pair());
+        app.change_table_view(View::Changes);
+        assert!(app.view == View::Changes && app.navigation_confirmation.is_none());
+        app.change_table_view(View::Data);
+        assert!(app.view == View::Data && app.navigation_confirmation.is_none());
+        app.rename_inline = true;
+        app.rename = Some(("a".into(), "b".into()));
+        app.change_table_view(View::Changes);
+        assert!(app.view == View::Data && app.navigation_confirmation.is_some(), "dirty draft must still prompt");
     }
 
     #[test]

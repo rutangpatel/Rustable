@@ -46,8 +46,12 @@ impl Rustable {
     }
 
     pub(super) fn navigation_needs_discard(&self, table: Option<&str>) -> bool {
+        self.navigation_needs_discard_for(table, true)
+    }
+
+    fn navigation_needs_discard_for(&self, table: Option<&str>, staged: bool) -> bool {
         let includes = |name: &str| table.is_none_or(|table| table == name);
-        self.changes.iter().any(|change| includes(change.table()))
+        (staged && self.changes.iter().any(|change| includes(change.table())))
             || (self.cell_draft_changed() && self.edit.as_ref().is_some_and(|edit| includes(&edit.table)))
             || (self.inline_rename_changed() && includes(&self.browse.table))
     }
@@ -76,9 +80,20 @@ impl Rustable {
     }
 
     pub(super) fn change_table_view(&mut self, view: View) {
-        // The Changes tab is where staged edits are reviewed: entering or leaving it discards nothing.
+        if view == self.view { return; }
+        // The Changes tab is where staged edits are reviewed: staged changes alone never block
+        // entering or leaving it, but a dirty editor draft still does.
         let review_tab = view == View::Changes || self.view == View::Changes;
-        if view == self.view || (!review_tab && self.defer_navigation(NavigationAction::View(view))) { return; }
+        if review_tab && self.navigation_confirmation.is_none() {
+            let table = self.edit.as_ref().map(|edit| edit.table.clone())
+                .or_else(|| (!self.edit_table().is_empty()).then(|| self.edit_table().to_owned()));
+            if !self.navigation_needs_discard_for(table.as_deref(), false) {
+                self.clear_untouched_editors();
+                self.view = view;
+                return;
+            }
+        }
+        if self.defer_navigation(NavigationAction::View(view)) { return; }
         self.view = view;
     }
 
