@@ -56,7 +56,7 @@ pub fn layout(
     layout_rows(ui, text, width, usize::MAX, false)
 }
 
-/// Keep token colors readable over a neutral editor-only selection background.
+/// Keep token colors readable over a muted editor-only selection background.
 pub fn selection_style(visuals: &mut egui::Visuals) {
     visuals.selection.preserve_text_color = true;
     if crate::solarized::is_active(visuals) {
@@ -64,9 +64,9 @@ pub fn selection_style(visuals: &mut egui::Visuals) {
         return;
     }
     visuals.selection.bg_fill = if visuals.dark_mode {
-        Color32::from_gray(65)
+        Color32::from_rgb(20, 52, 110)
     } else {
-        Color32::from_rgb(213, 223, 232)
+        Color32::from_rgb(205, 224, 255)
     };
 }
 

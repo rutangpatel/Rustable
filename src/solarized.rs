@@ -66,10 +66,10 @@ pub fn apply(v: &mut Visuals) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn contrast(a: Color32, b: Color32) -> f32 {
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
         let luminance = |color: Color32| {
             let rgb = [color.r(), color.g(), color.b()].map(|value| {
                 let value = f32::from(value) / 255.0;

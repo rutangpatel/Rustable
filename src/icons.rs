@@ -255,7 +255,7 @@ impl DatabaseEngine {
         let (rect, response) = ui.allocate_exact_size(egui::vec2(108.0, 112.0), egui::Sense::click());
         let visuals = ui.style().interact_selectable(&response, selected);
         ui.painter().rect(rect, 10.0, if selected { ui.visuals().selection.bg_fill.gamma_multiply(0.3) } else { visuals.weak_bg_fill },
-            if selected || response.has_focus() { egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill) } else { visuals.bg_stroke }, egui::StrokeKind::Inside);
+            if selected || response.has_focus() { egui::Stroke::new(2.0_f32, crate::neon::accent(ui.visuals())) } else { visuals.bg_stroke }, egui::StrokeKind::Inside);
         let center = egui::pos2(rect.center().x, rect.top() + 39.0);
         ui.painter().circle_filled(center, 28.0, egui::Color32::from_rgb(244, 241, 234));
         self.image().paint_at(ui, egui::Rect::from_center_size(center, egui::vec2(43.0, 43.0)));

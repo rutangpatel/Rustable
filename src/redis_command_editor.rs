@@ -37,7 +37,7 @@ impl Editor {
                         "Run selection"
                     },
                     busy,
-                    Color32::from_rgb(50, 104, 224),
+                    crate::neon::BLUE,
                 ),
             )
             .on_hover_text(format!(

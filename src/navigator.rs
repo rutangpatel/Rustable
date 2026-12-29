@@ -156,7 +156,7 @@ impl Rustable {
                     ui.horizontal(|ui| {
                         if ui.add_sized([90.0, 28.0], egui::Button::new("Cancel").corner_radius(7.0)).clicked() { open = false; }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let button = egui::Button::new(RichText::new("Open").color(Color32::WHITE)).fill(Color32::from_rgb(0, 122, 255)).corner_radius(7.0);
+                            let button = egui::Button::new(RichText::new("Open").color(Color32::WHITE)).fill(crate::neon::BLUE).corner_radius(7.0);
                             if ui.add_enabled_ui(!entries.is_empty() && self.pending.is_none(), |ui| ui.add_sized([90.0, 28.0], button)).inner.clicked() {
                                 chosen = entries.get(self.navigator.selected).map(|entry| entry.destination.clone());
                             }

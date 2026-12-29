@@ -158,6 +158,7 @@ pub(crate) fn run() -> eframe::Result {
             matrix: None,
             launcher_hidden: false, quitting: false, close_confirmation: None, native_menu_installed: false,
             migrate_launcher_size: false, update_save_error: None, window_sizes: Default::default(),
+            single_window: false, active_window: None, root_title: String::new(),
         };
         Ok(Box::new(Profile { sessions, commands, output, began, status, updates: 0,
             first: true, leases: Vec::new() }))
