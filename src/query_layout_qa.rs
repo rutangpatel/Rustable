@@ -200,6 +200,7 @@ impl Rustable {
                     Appearance::Dark
                 };
                 apply_theme(&cc.egui_ctx, app.prefs.appearance);
+                app.settings_open = std::env::var_os("RUSTABLE_SETTINGS_CAPTURE").is_some();
                 if std::env::var_os("RUSTABLE_TABLE_SELECTION_CAPTURE").is_some() {
                     app.view = View::Data;
                     app.table = app.tabs[0].grid.clone();

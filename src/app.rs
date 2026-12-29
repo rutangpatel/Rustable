@@ -104,7 +104,7 @@ fn error_toast(ctx: &egui::Context, error: &str, actions: impl FnOnce(&mut egui:
     dismissed
 }
 
-pub(crate) const BLUE: Color32 = Color32::from_rgb(50, 104, 224);
+pub(crate) use crate::neon::BLUE;
 const MUTED: Color32 = Color32::from_rgb(125, 137, 156);
 const GREEN: Color32 = Color32::from_rgb(40, 145, 110);
 
@@ -4755,7 +4755,7 @@ Right-click to inspect or remove individual changes",
                 data.insert_temp(id, active);
                 previous != Some(active)
             });
-            let tab_fill = if crate::solarized::is_active(ui.visuals()) { ui.visuals().faint_bg_color } else if ui.visuals().dark_mode { Color32::from_rgb(48, 48, 48) } else { Color32::from_rgb(226, 228, 231) };
+            let tab_fill = ui.visuals().faint_bg_color;
             egui::Frame::new().fill(tab_fill).inner_margin(egui::Margin::symmetric(4, 4)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let tab_count = self.tabs.iter().filter(|tab| tab.open).count() + self.table_tabs.len();
@@ -5581,13 +5581,7 @@ Right-click to inspect or remove individual changes",
         let gutter_width = digits as f32 * 8.0 + 16.0;
         let mut active_caret = self.tabs[self.tab].cursor.start;
         let mut text_left = ui.cursor().left();
-        let editor_background = if crate::solarized::is_active(ui.visuals()) {
-            ui.visuals().extreme_bg_color
-        } else if ui.visuals().dark_mode {
-            Color32::from_gray(30)
-        } else {
-            Color32::from_gray(250)
-        };
+        let editor_background = ui.visuals().extreme_bg_color;
         let editor_rect = egui::Rect::from_min_size(
             ui.cursor().min,
             egui::vec2(ui.available_width(), editor_height),
@@ -9050,33 +9044,7 @@ fn apply_theme(ctx: &egui::Context, appearance: Appearance) {
         } else {
             egui::Visuals::light()
         };
-        visuals.selection.bg_fill = if dark {
-            Color32::from_rgb(24, 91, 186)
-        } else {
-            Color32::from_rgb(225, 235, 255)
-        };
-        visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
-        if dark {
-            visuals.panel_fill = Color32::from_rgb(29, 29, 29);
-            visuals.window_fill = Color32::from_rgb(38, 38, 38);
-            visuals.extreme_bg_color = Color32::from_rgb(32, 32, 32);
-            visuals.faint_bg_color = Color32::from_rgb(44, 44, 44);
-            visuals.override_text_color = Some(Color32::from_rgb(214, 214, 214));
-            visuals.hyperlink_color = Color32::from_rgb(127, 177, 255);
-            visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 233, 255));
-            visuals.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0_f32, Color32::from_rgb(57, 57, 57));
-        } else {
-            visuals.hyperlink_color = BLUE;
-            visuals.panel_fill = Color32::from_rgb(248, 250, 253);
-            visuals.window_fill = Color32::WHITE;
-            visuals.extreme_bg_color = Color32::WHITE;
-            visuals.faint_bg_color = Color32::from_rgb(241, 245, 250);
-            visuals.override_text_color = Some(Color32::from_rgb(47, 59, 77));
-            visuals.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0_f32, Color32::from_rgb(225, 231, 240));
-        }
-        if appearance.solarized() { crate::solarized::apply(&mut visuals); }
+        if appearance.solarized() { crate::solarized::apply(&mut visuals); } else { crate::neon::apply(&mut visuals); }
         let mut style = (*ctx.style_of(theme)).clone();
         style.visuals = visuals;
         {
@@ -9428,7 +9396,7 @@ fn table_view_switch(ui: &mut egui::Ui, current: &mut View) {
 fn filter_button(selected: bool) -> impl egui::Widget {
     move |ui: &mut egui::Ui| {
         let response = ui.add(result_search_button());
-        if selected { ui.painter().line_segment([response.rect.left_bottom(), response.rect.right_bottom()], Stroke::new(2.0_f32, ui.visuals().selection.bg_fill)); }
+        if selected { ui.painter().line_segment([response.rect.left_bottom(), response.rect.right_bottom()], Stroke::new(2.0_f32, crate::neon::accent(ui.visuals()))); }
         response.on_hover_text(format!("Show or hide table filters · {}", crate::icons::shortcut(ui.ctx(), false, "F")))
     }
 }
@@ -9501,19 +9469,11 @@ fn paint_workspace_tab(
     preview: bool,
     text_inset: f32,
 ) {
-    let dark = ui.visuals().dark_mode;
-    let (fill, outline) = match (dark, selected, response.hovered()) {
-        (true, true, _) => (78, 96),
-        (true, false, true) => (64, 82),
-        (true, false, false) => (59, 59),
-        (false, true, _) => (255, 190),
-        (false, false, true) => (240, 192),
-        (false, false, false) => (210, 210),
-    };
-    let (fill, outline) = if crate::solarized::is_active(ui.visuals()) {
-        (if selected || response.hovered() { ui.visuals().panel_fill } else { ui.visuals().faint_bg_color },
-         ui.visuals().widgets.noninteractive.bg_stroke.color)
-    } else { (Color32::from_gray(fill), Color32::from_gray(outline)) };
+    let visuals = ui.visuals();
+    // Result tabs sit directly on the panel, so a panel-colored hover would vanish there.
+    let hover = if crate::solarized::is_active(visuals) { visuals.panel_fill } else { visuals.widgets.hovered.weak_bg_fill };
+    let fill = if selected { visuals.panel_fill } else if response.hovered() { hover } else { visuals.faint_bg_color };
+    let outline = crate::neon::accent(ui.visuals());
     ui.painter().rect(rect, 10.0, fill,
         if selected { Stroke::new(1.0_f32, outline) } else { Stroke::NONE }, egui::StrokeKind::Inside);
     let text_rect = egui::Rect::from_min_max(

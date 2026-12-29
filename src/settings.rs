@@ -83,7 +83,7 @@ fn theme_card(ui: &mut egui::Ui, choice: Appearance, selected: bool, width: f32)
         )
     });
     let outline = if selected {
-        egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill)
+        egui::Stroke::new(2.0_f32, crate::neon::accent(ui.visuals()))
     } else {
         ui.style().interact(&response).bg_stroke
     };
@@ -103,14 +103,14 @@ fn theme_card(ui: &mut egui::Ui, choice: Appearance, selected: bool, width: f32)
     let background = match (dark, solar) {
         (true, true) => Color32::from_rgb(0, 43, 54),
         (false, true) => Color32::from_rgb(253, 246, 227),
-        (true, false) => Color32::from_gray(32),
-        (false, false) => Color32::from_gray(248),
+        (true, false) => Color32::BLACK,
+        (false, false) => Color32::WHITE,
     };
     let side = match (dark, solar) {
         (true, true) => Color32::from_rgb(7, 54, 66),
         (false, true) => Color32::from_rgb(238, 232, 213),
-        (true, false) => Color32::from_gray(46),
-        (false, false) => Color32::from_gray(229),
+        (true, false) => crate::neon::DARK_SURFACE,
+        (false, false) => crate::neon::LIGHT_SURFACE,
     };
     ui.painter().rect_filled(preview, 4.0, background);
     ui.painter().rect_filled(
@@ -130,8 +130,10 @@ fn theme_card(ui: &mut egui::Ui, choice: Appearance, selected: bool, width: f32)
         let color = if line % 2 == 0 {
             if solar {
                 Color32::from_rgb(38, 139, 210)
+            } else if dark {
+                crate::neon::NEON
             } else {
-                Color32::from_rgb(106, 148, 213)
+                crate::neon::BLUE
             }
         } else if dark {
             Color32::from_gray(103)
@@ -154,7 +156,7 @@ fn theme_card(ui: &mut egui::Ui, choice: Appearance, selected: bool, width: f32)
     if choice == Appearance::System {
         let half =
             egui::Rect::from_min_max(egui::pos2(preview.center().x, preview.top()), preview.max);
-        ui.painter().rect_filled(half, 4.0, Color32::from_gray(37));
+        ui.painter().rect_filled(half, 4.0, Color32::BLACK);
         for line in 0..4 {
             let y = preview.top() + 20.0 + line as f32 * 8.0;
             ui.painter().line_segment(
@@ -162,7 +164,7 @@ fn theme_card(ui: &mut egui::Ui, choice: Appearance, selected: bool, width: f32)
                     egui::pos2(half.left() + 4.0, y),
                     egui::pos2(half.right() - 6.0, y),
                 ],
-                egui::Stroke::new(2.5_f32, Color32::from_rgb(106, 148, 213)),
+                egui::Stroke::new(2.5_f32, crate::neon::NEON),
             );
         }
     }

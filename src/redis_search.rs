@@ -474,7 +474,7 @@ impl View {
                 });
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if (ui.add_enabled(self.index.is_some(), crate::icons::query_run_button("Run query", false, egui::Color32::from_rgb(50, 104, 224))).clicked() || shortcut)
+                        if (ui.add_enabled(self.index.is_some(), crate::icons::query_run_button("Run query", false, crate::neon::BLUE)).clicked() || shortcut)
                             && let Some(index) = &self.index {
                             action = Some(Action::Request(self.current_request(index.clone())));
                         }

@@ -31,6 +31,7 @@ mod icons;
 mod json_editor;
 mod line_comment;
 mod native_menu;
+mod neon;
 mod pane_sizes;
 mod query_notification;
 mod redis_analysis;

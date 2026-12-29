@@ -151,7 +151,7 @@ fn library_row(ui: &mut egui::Ui, text: &str, selected: bool, folder: bool) -> e
     } else if response.hovered() {
         ui.painter().rect_filled(rect, 8.0, ui.visuals().widgets.hovered.weak_bg_fill);
     }
-    let color = if selected { egui::Color32::WHITE } else { ui.visuals().text_color() };
+    let color = if selected { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text));
     let center = rect.left_center() + egui::vec2(14.0, 0.0);
     crate::icons::paint(ui.painter(), center, if folder { "folder" } else { "file-code" }, 16.0,

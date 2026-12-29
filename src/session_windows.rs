@@ -732,7 +732,7 @@ fn rail_item(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::click());
     let visuals = ui.visuals();
-    let (panel, accent, hover) = (visuals.panel_fill, visuals.selection.bg_fill, visuals.widgets.hovered.weak_bg_fill);
+    let (panel, accent, hover) = (visuals.panel_fill, crate::neon::accent(visuals), visuals.widgets.hovered.weak_bg_fill);
     let color = if selected { visuals.strong_text_color() } else { visuals.text_color() };
     if selected {
         ui.painter().rect_filled(rect, 0.0, panel);

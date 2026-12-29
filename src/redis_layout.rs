@@ -19,7 +19,7 @@ impl Workspace {
                         let response = ui.add(egui::Button::new(title).frame(false).min_size(egui::vec2(92.0, 30.0)));
                         if selected {
                             let r = response.rect;
-                            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill));
+                            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0_f32, crate::neon::accent(ui.visuals())));
                         }
                         if response.clicked() { self.section = section; }
                     }

@@ -102,6 +102,13 @@ the artwork to compensate for a runtime override. Compare visible icon bounds
 with native apps at the same size, and inspect both the Dock and app switcher
 after launching the rebuilt bundle before claiming visual verification.
 
+## Light and Dark appearance
+
+Dark is true black with neon-blue accents; Light is white with deep-blue accents.
+Both palettes live in `src/neon.rs`. Use `neon::BLUE` for filled buttons with white
+text and `neon::accent` for thin outlines and underlines: Light's selection fill is
+too pale to draw a visible line. Keep text and accents at 4.5:1 contrast or better.
+
 ## Solarized appearance
 
 Settings (⌘, on macOS, also available in the application menu) includes visual
